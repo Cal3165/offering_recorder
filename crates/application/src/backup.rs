@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use offering_domain::entities::audit_event::AuditAction;
+use offering_domain::entities::audit_event::{AuditAction, AuditEvent};
 use offering_domain::entities::backup::Backup;
 use offering_domain::entities::user::User;
 use offering_persistence::{AuditRepository, BackupRepository};
@@ -95,7 +95,22 @@ impl<'a> BackupService<'a> {
         if !can_backup(actor) {
             return Err(unauthorized("manage backups"));
         }
-        Ok(self.backups.list().await?)
+        self.storage
+            .available_backups(self.backups.list().await?, false)
+            .await
+    }
+
+    /// Include pre-restore snapshots only in the restore picker. They must not
+    /// suppress overdue backup warnings or count towards the pruning floor.
+    /// # Errors
+    /// Returns an error for unauthorized actors or unreadable directories.
+    pub async fn restore_choices(&self, actor: &User) -> AppResult<Vec<Backup>> {
+        if !can_backup(actor) {
+            return Err(unauthorized("manage backups"));
+        }
+        self.storage
+            .available_backups(self.backups.list().await?, can_restore(actor))
+            .await
     }
 
     /// Delete backup files and rows whose `retained_until` has passed, always
@@ -115,7 +130,7 @@ impl<'a> BackupService<'a> {
             return Err(unauthorized("manage backups"));
         }
         let now = Utc::now();
-        let backups = self.backups.list().await?;
+        let backups = self.list_backups(actor).await?;
         // Collect ids/paths first: `select_prunable_backups` borrows `backups`.
         let prunable: Vec<(uuid::Uuid, String)> = select_prunable_backups(&backups, now)
             .into_iter()
@@ -229,30 +244,33 @@ impl<'a> BackupService<'a> {
                 )),
             )
             .await?;
+        // The storage layer still has the safety copy and exclusive access
+        // when it writes this event. Any failure can therefore roll back
+        // before a different user database becomes visible to the session.
+        let completion = AuditEvent::create(
+            actor.id,
+            AuditAction::Restore,
+            "Backup",
+            None,
+            None,
+            None,
+            Some(format!(
+                "database restore completed from {}",
+                backup_path.display()
+            )),
+        );
         match self
             .storage
-            .restore_backup_file(db_path, backup_path, safety_dir, passphrase)
+            .restore_backup_file(
+                db_path,
+                backup_path,
+                safety_dir,
+                passphrase,
+                Some(completion),
+            )
             .await
         {
-            Ok(()) => {
-                // Written through the fresh pool: lands in the restored
-                // database's audit log.
-                self.audit
-                    .record(
-                        actor,
-                        AuditAction::Restore,
-                        "Backup",
-                        None,
-                        None,
-                        None,
-                        Some(format!(
-                            "database restore completed from {}",
-                            backup_path.display()
-                        )),
-                    )
-                    .await?;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(e) => {
                 let _ = self
                     .audit

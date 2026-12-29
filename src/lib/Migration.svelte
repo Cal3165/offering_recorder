@@ -3,6 +3,7 @@
   import type { CsvImportSummary } from "./types";
 
   let csv = $state("");
+  let imported = $state({ csv: "", basis: "" });
   let summary = $state<CsvImportSummary | null>(null);
   let error = $state("");
   let busy = $state(false);
@@ -28,7 +29,31 @@ Jane,Doe,Jane,,,,"AB2 3EF",jane.doe@example.com,01234 567890`;
     }
     busy = true;
     try {
-      summary = await importDonorsCsv(csv, basis === "" ? null : basis);
+      imported = { csv, basis };
+      summary = await importDonorsCsv(imported.csv, imported.basis || null);
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function confirmDistinct(row: number) {
+    if (busy || !summary) return;
+    const index = summary.rows.findIndex(r => r.row === row && r.status === "NeedsReview");
+    if (index < 0) return;
+    busy = true;
+    error = "";
+    try {
+      const result = await importDonorsCsv(imported.csv, imported.basis || null, row);
+      summary.rows[index] = result.rows[0];
+      summary.needs_review -= 1;
+      summary.created += result.created;
+      summary.duplicates += result.duplicates;
+      summary.errors += result.errors;
+      if (result.created) summary.basis_note = imported.basis
+        ? `Imported donors use the batch basis ${imported.basis}. Review it for each donor.`
+        : "Imported donors have no recorded lawful basis. Complete it for each donor.";
     } catch (e) {
       error = String(e);
     } finally {
@@ -42,14 +67,14 @@ Jane,Doe,Jane,,,,"AB2 3EF",jane.doe@example.com,01234 567890`;
   <p class="muted">
     Bulk-import donors from a spreadsheet exported as CSV. The first row must be a header; the first-name and
     last-name columns are required (aliases such as <code>forename</code>/<code>surname</code> are recognised).
-    Rows matching an existing donor are skipped; problem rows are reported below without affecting the rest.
+    Identical profiles are skipped. Review possible matches below and confirm a row only if it belongs to a different person.
     Choose one lawful basis for the whole batch — or leave "Not recorded" and complete each donor's basis afterwards.
   </p>
   <div class="row">
     <button class="secondary" onclick={useTemplate}>Insert sample template</button>
     <label>
       Lawful basis for this batch
-      <select bind:value={basis} aria-label="Lawful basis for this batch">
+      <select value={basis} onchange={(event) => basis = event.currentTarget.value} aria-label="Lawful basis for this batch">
         <option value="">Not recorded (complete per donor later)</option>
         <option value="Consent">Consent</option>
         <option value="Contract">Contract</option>
@@ -75,6 +100,7 @@ Jane,Doe,Jane,,,,"AB2 3EF",jane.doe@example.com,01234 567890`;
     <div class="row">
       <span class="badge">Created: {summary.created}</span>
       <span class="badge error-badge">Duplicates skipped: {summary.duplicates}</span>
+      <span class="badge">Needs review: {summary.needs_review}</span>
       <span class="badge error-badge">Errors: {summary.errors}</span>
     </div>
     {#if summary.rows.length > 0}
@@ -88,7 +114,11 @@ Jane,Doe,Jane,,,,"AB2 3EF",jane.doe@example.com,01234 567890`;
               <td>{r.row}</td>
               <td>{r.name}</td>
               <td>{r.status}</td>
-              <td class="muted">{r.message ?? ""}</td>
+              <td class="muted">{r.message ?? ""}
+                {#if r.status === "NeedsReview"}
+                  <button disabled={busy || csv !== imported.csv || basis !== imported.basis} onclick={() => confirmDistinct(r.row)}>Import row {r.row} as a separate donor</button>
+                {/if}
+              </td>
             </tr>
           {/each}
         </tbody>

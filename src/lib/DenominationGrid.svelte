@@ -58,22 +58,21 @@
     onChange?.();
   }
 
-  function commit(name: string, label: string) {
-    if (readonly) return;
+  function commit(name: string, label: string): boolean {
+    if (readonly) return false;
     const raw = (texts[name] ?? "").trim();
-    // Whole non-negative integers only — never silently coerce garbage to 0.
-    if (!/^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed > 0xffffffff) {
       texts[name] = String(counts[name] ?? 0);
-      gridError = `Invalid count for ${label}: enter a whole number (0 or more).`;
-      return;
+      gridError = `Invalid count for ${label}: enter a whole number from 0 to 4294967295.`;
+      return false;
     }
-    const parsed = parseInt(raw, 10);
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
-      texts[name] = String(counts[name] ?? 0);
-      gridError = `Invalid count for ${label}: enter a whole number (0 or more).`;
-      return;
+    if ((counts[name] ?? 0) !== parsed) setCount(name, parsed);
+    else {
+      texts[name] = String(parsed);
+      gridError = "";
     }
-    setCount(name, parsed);
+    return true;
   }
 </script>
 
@@ -91,8 +90,11 @@
         bind:value={texts[d.name]}
         onblur={() => commit(d.name, d.label)}
         onkeydown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            if (e.repeat || e.isComposing || !commit(d.name, d.label)) return;
+          }
           onKeydown?.(e, i);
-          if (e.key === "Enter") commit(d.name, d.label);
         }}
         title="Whole number, 0 or more"
         aria-label={`${d.label} count`}

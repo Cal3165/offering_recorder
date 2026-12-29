@@ -242,12 +242,33 @@ impl DeclarationAmendmentRepository for SqliteDeclarationAmendmentRepository {
         Ok((amendment, declaration))
     }
 
-    async fn delete(&self, id: Uuid) -> RepoResult<()> {
-        sqlx::query("DELETE FROM declaration_amendments WHERE id = ?")
+    async fn delete(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<()> {
+        // A concurrent approval, reconciliation or edit invalidates the deletion.
+        let mut conn = self.pool.get().acquire().await.map_err(map_db_err)?;
+        let result = sqlx::query("DELETE FROM declaration_amendments WHERE id = ? AND updated_at = ? AND status IN ('\"Draft\"','\"CounterSigned\"','\"CheckerSigned\"')")
             .bind(id)
-            .execute(&self.pool.get())
+            .bind(expected_updated_at)
+            .execute(&mut *conn)
             .await
             .map_err(map_db_err)?;
+        if result.rows_affected() != 1 {
+            if super::row_exists(
+                &mut conn,
+                "SELECT 1 FROM declaration_amendments WHERE id = ?",
+                id,
+            )
+            .await?
+            {
+                return Err(RepoError::Conflict(
+                    "Record changed or is protected. Reload before deleting.".into(),
+                ));
+            }
+            return Err(RepoError::NotFound);
+        }
         Ok(())
     }
 

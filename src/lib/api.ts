@@ -317,10 +317,10 @@ export const exportIif = (start: string, end: string) =>
   run<string>("export_iif", { start, end });
 
 // GASDS claims
-export const gasdsClaimReadiness = (tax_year: number) =>
-  run<ClaimReadiness>("gasds_claim_readiness", { tax_year: tax_year });
-export const prepareGasdsClaim = (tax_year: number, method: GasdsClaimMethod) =>
-  run<GasdsClaim>("prepare_gasds_claim", { tax_year: tax_year, method });
+export const gasdsClaimReadiness = (tax_year: number, community_building_id: string | null = null) =>
+  run<ClaimReadiness>("gasds_claim_readiness", { tax_year, community_building_id });
+export const prepareGasdsClaim = (tax_year: number, method: GasdsClaimMethod, community_building_id: string | null) =>
+  run<GasdsClaim>("prepare_gasds_claim", { tax_year, method, community_building_id });
 export const markGasdsClaimPrepared = (claim_id: string) =>
   run<GasdsClaim>("mark_gasds_claim_prepared", { claim_id: claim_id });
 export const submitGasdsClaimForReview = (claim_id: string) =>
@@ -343,7 +343,7 @@ export const updateCommunityBuilding = (id: string, input: CommunityBuildingInpu
 // backups
 export const createBackup = (passphrase: string) =>
   run<Backup>("create_backup", { passphrase });
-export const listBackups = () => run<Backup[]>("list_backups");
+export const listBackups = (include_safety = false) => run<Backup[]>("list_backups", { include_safety });
 export const pruneExpiredBackups = () =>
   run<number>("prune_expired_backups");
 export const restoreBackup = (backup_path: string, passphrase: string) =>
@@ -355,8 +355,8 @@ export const recentAuditEvents = (limit: number, offset?: number) =>
   run<AuditEvent[]>("recent_audit_events", { limit, offset: offset ?? 0 });
 
 // migration
-export const importDonorsCsv = (csv: string, lawful_basis?: string | null) =>
-  run<CsvImportSummary>("import_donors_csv", { csv, lawful_basis: lawful_basis ?? null });
+export const importDonorsCsv = (csv: string, lawful_basis?: string | null, confirm_row: number | null = null) =>
+  run<CsvImportSummary>("import_donors_csv", { csv, lawful_basis: lawful_basis ?? null, confirm_row });
 
 // retention
 export const retentionReport = () => run<RetentionReport>("retention_report");

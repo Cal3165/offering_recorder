@@ -3,7 +3,7 @@ use offering_domain::entities::audit_event::AuditAction;
 use offering_domain::entities::donor::{Donor, DonorType, LawfulBasis};
 use offering_domain::entities::user::User;
 use offering_domain::postcode::Postcode;
-use offering_domain::retention::retention_deadline;
+use offering_domain::retention::{status as retention_status, RetentionStatus};
 use offering_persistence::{
     AuditRepository, DonationRepository, DonorRepository, GiftAidRepository,
 };
@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::audit::AuditLog;
 use crate::error::{unauthorized, AppResult};
-use crate::permissions::{can_manage_donors, can_redact_donor_pii};
+use crate::permissions::{can_manage_donors, can_manage_gift_aid, can_redact_donor_pii};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CreateDonorInput {
@@ -186,7 +186,8 @@ impl<'a> DonorService<'a> {
                 d.email.as_deref().map(|e| e.trim().to_lowercase()),
             ) {
                 if !have.is_empty() && want == have {
-                    score += 2;
+                    // A shared email warrants a review even after a name change.
+                    score += 4;
                 }
             }
             if norm_phone.len() >= 6 {
@@ -318,34 +319,58 @@ impl<'a> DonorService<'a> {
         Ok(donor)
     }
 
+    // Gift Aid operators need names, address and taxpayer status to prepare
+    // declarations. Donor management and contact details remain separate.
+    fn donor_reader(actor: &User) -> AppResult<fn(Donor) -> Donor> {
+        if can_manage_donors(actor) {
+            return Ok(std::convert::identity);
+        }
+        if can_manage_gift_aid(actor) {
+            return Ok(|mut d| {
+                d.email = None;
+                d.phone = None;
+                d.lawful_basis = None;
+                d.privacy_notice_version = None;
+                d
+            });
+        }
+        Err(unauthorized("view donor details"))
+    }
+
     /// # Errors
     ///
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn get_donor(&self, actor: &User, id: Uuid) -> AppResult<Option<Donor>> {
-        if !can_manage_donors(actor) {
-            return Err(unauthorized("view donor details"));
-        }
-        Ok(self.donors.get(id).await?)
+        let project = Self::donor_reader(actor)?;
+        Ok(self.donors.get(id).await?.map(project))
     }
 
     /// # Errors
     ///
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn list_donors(&self, actor: &User) -> AppResult<Vec<Donor>> {
-        if !can_manage_donors(actor) {
-            return Err(unauthorized("view donor details"));
-        }
-        Ok(self.donors.list(None, None).await?)
+        let project = Self::donor_reader(actor)?;
+        Ok(self
+            .donors
+            .list(None, None)
+            .await?
+            .into_iter()
+            .map(project)
+            .collect())
     }
 
     /// # Errors
     ///
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn list_active_donors(&self, actor: &User) -> AppResult<Vec<Donor>> {
-        if !can_manage_donors(actor) {
-            return Err(unauthorized("view donor details"));
-        }
-        Ok(self.donors.list_active(None, None).await?)
+        let project = Self::donor_reader(actor)?;
+        Ok(self
+            .donors
+            .list_active(None, None)
+            .await?
+            .into_iter()
+            .map(project)
+            .collect())
     }
 
     /// # Errors
@@ -357,13 +382,33 @@ impl<'a> DonorService<'a> {
         query: &str,
         include_inactive: bool,
     ) -> AppResult<Vec<Donor>> {
-        if !can_manage_donors(actor) {
-            return Err(unauthorized("view donor details"));
+        let project = Self::donor_reader(actor)?;
+        if can_manage_donors(actor) {
+            return Ok(self
+                .donors
+                .search(query, include_inactive, None, None)
+                .await?);
         }
+        // Do not let restricted lookups match hidden email/phone fields.
+        let needle = query.trim().to_lowercase();
         Ok(self
             .donors
-            .search(query, include_inactive, None, None)
-            .await?)
+            .list(None, None)
+            .await?
+            .into_iter()
+            .map(project)
+            .filter(|d| include_inactive || d.is_active)
+            .filter(|d| {
+                format!(
+                    "{} {} {}",
+                    d.first_name,
+                    d.last_name,
+                    d.preferred_name.as_deref().unwrap_or_default()
+                )
+                .to_lowercase()
+                .contains(&needle)
+            })
+            .collect())
     }
 
     /// # Errors
@@ -506,10 +551,11 @@ impl<'a> DonorService<'a> {
             .ok_or_else(|| crate::error::AppError::NotFound("donor not found".into()))?;
         let today = chrono::Utc::now().date_naive();
 
-        let donations = self.donations.list_by_donor(donor_id).await?;
-        let blocking_donations = donations
+        let history = self.donations.retention_history(Some(donor_id)).await?;
+        let blocking_donations = history
+            .donations
             .iter()
-            .filter(|d| retention_deadline(d.date) >= today)
+            .filter(|d| retention_status(d.date, today) != RetentionStatus::Expired)
             .count();
         if blocking_donations > 0 {
             return Err(crate::error::AppError::Conflict(format!(
@@ -528,10 +574,8 @@ impl<'a> DonorService<'a> {
         let blocking_declarations = declarations
             .iter()
             .filter(|d| {
-                let anchor = d
-                    .received_at
-                    .map_or(d.effective_from, |received| received.min(d.effective_from));
-                retention_deadline(anchor.date_naive()) >= today
+                retention_status(crate::retention::declaration_record_date(d), today)
+                    != RetentionStatus::Expired
             })
             .count();
         if blocking_declarations > 0 {
@@ -553,7 +597,10 @@ impl<'a> DonorService<'a> {
         donor.deactivate();
         // The lawful-basis history is kept: it records WHY data was held and
         // is itself part of the accountability trail, not identifying data.
-        let updated = self.donors.update(donor, expected_updated_at).await?;
+        let updated = self
+            .donors
+            .redact(donor, expected_updated_at, history.evidence_revision)
+            .await?;
         self.audit
             .record(
                 actor,

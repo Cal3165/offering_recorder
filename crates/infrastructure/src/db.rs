@@ -2,6 +2,7 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
+use sqlx::Connection;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -9,43 +10,94 @@ use crate::error::{InfraError, InfraResult};
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
+// Commit 5d033b4 prepended recovery comments to three already applied
+// migrations. Keep the original SQLx history intact on those installations.
+// Never substitute a checksum for any other file or any further edit.
+static LEGACY: Migrator = sqlx::migrate!("./fixtures/legacy");
+
+pub(crate) async fn migrate(conn: &mut sqlx::SqliteConnection) -> InfraResult<()> {
+    let existing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if existing {
+        let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, checksum FROM _sqlx_migrations WHERE version IN (20240112000000,20240113000000,20240114000000)",
+        ).fetch_all(&mut *conn).await?;
+        let mut compatible = Migrator {
+            migrations: MIGRATOR.migrations.clone(),
+            ..Migrator::DEFAULT
+        };
+        for original in LEGACY.iter() {
+            if !applied.iter().any(|(version, checksum)| {
+                *version == original.version && checksum == original.checksum.as_ref()
+            }) {
+                continue;
+            }
+            if let Some(current) = compatible
+                .migrations
+                .to_mut()
+                .iter_mut()
+                .find(|m| m.version == original.version)
+            {
+                // Only the exact historical comment prefixes are supported.
+                if legacy_pair(current, original) {
+                    *current = original.clone();
+                }
+            }
+        }
+        compatible.run_direct(None, conn, false).await?;
+    } else {
+        MIGRATOR.run_direct(None, conn, false).await?;
+    }
+    Ok(())
+}
+
+fn legacy_pair(current: &sqlx::migrate::Migration, original: &sqlx::migrate::Migration) -> bool {
+    let Some(prefix) = current.sql.as_str().strip_suffix(original.sql.as_str()) else {
+        return false;
+    };
+    let expected = match original.version {
+        20_240_112_000_000 => include_str!("../fixtures/20240112.comments"),
+        20_240_113_000_000 => include_str!("../fixtures/20240113.comments"),
+        20_240_114_000_000 => include_str!("../fixtures/20240114.comments"),
+        _ => return false,
+    };
+    prefix == expected
+}
+
 /// How long a connection waits on a locked database before surfacing
 /// `SQLITE_BUSY` (Phase 2.2): concurrent writers (offering creates, meeting
 /// creates) serialise instead of failing immediately.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Apply per-connection pragmas after connecting: WAL lets readers proceed
-/// during a writer's transaction and `NORMAL` synchronous is the documented
-/// safe setting for WAL mode.
-async fn apply_pragmas(pool: &SqlitePool) -> InfraResult<()> {
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(pool)
-        .await
-        .map_err(InfraError::Database)?;
-    sqlx::query("PRAGMA synchronous=NORMAL")
-        .execute(pool)
-        .await
-        .map_err(InfraError::Database)?;
-    Ok(())
-}
-
 /// # Errors
 ///
 /// Returns [`RepoError`] if the database operation fails or stored data is invalid.
 pub async fn connect(path: &str) -> InfraResult<SqlitePool> {
+    open_pool(path, true).await
+}
+
+pub(crate) async fn open_pool(path: &str, create: bool) -> InfraResult<SqlitePool> {
     let options = SqliteConnectOptions::from_str(path)
         .map_err(|e| InfraError::Message(format!("invalid sqlite path: {e}")))?
-        .create_if_missing(true)
+        .create_if_missing(create)
         .foreign_keys(true)
         .busy_timeout(BUSY_TIMEOUT)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal);
+    // Upgrade on a dedicated connection before opening the pool. Otherwise a
+    // second connection can retain pre-upgrade column metadata and fail on
+    // the first SELECT * from a table changed by ALTER TABLE.
+    let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;
+    let result = migrate(&mut conn).await;
+    conn.close().await?;
+    result?;
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect_with(options)
+        .connect_with(options.create_if_missing(false))
         .await?;
-    apply_pragmas(&pool).await?;
-    MIGRATOR.run(&pool).await?;
     Ok(pool)
 }
 
@@ -236,3 +288,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod upgrade_tests;

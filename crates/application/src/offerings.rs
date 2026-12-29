@@ -6,15 +6,15 @@ use offering_domain::entities::donation::{Donation, DonationClassification};
 use offering_domain::entities::offering::{Offering, OfferingStatus};
 use offering_domain::entities::role::Role;
 use offering_domain::entities::user::User;
-use offering_domain::gasds::{GasdsCalculator, GasdsConfig, GasdsResult};
+use offering_domain::gasds::{per_donation_limit_pence, ExclusionReason, GasdsCalculator};
 use offering_domain::money::Money;
 use offering_domain::offering_number::OfferingNumber;
 use offering_domain::payment_method::PaymentMethod;
 use offering_domain::signature::SigningPolicy;
 use offering_persistence::{
-    AmendmentRepository, AuditRepository, GasdsClaimRepository, GiftAidRepository,
-    MeetingRepository, OfferingRepository,
+    AmendmentRepository, AuditRepository, GiftAidRepository, MeetingRepository, OfferingRepository,
 };
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::audit::AuditLog;
@@ -72,25 +72,44 @@ pub struct OfferingReport {
     pub amendments: Vec<Amendment>,
 }
 
+/// This view can include draft gifts spanning several tax years. Only the
+/// claims service calculates the remaining annual and matching allowances.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GasdsPreview {
+    pub note: &'static str,
+    pub eligible_amount: Money,
+    pub excluded_amount: Money,
+    pub evaluations: Vec<GasdsGiftPreview>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GasdsGiftPreview {
+    pub donation_id: Uuid,
+    pub date: NaiveDate,
+    pub classification: DonationClassification,
+    pub amount: Money,
+    pub eligible_amount: Money,
+    pub excluded_amount: Money,
+    pub eligible: bool,
+    pub exclusion_reason: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct OfferingService<'a> {
     offerings: &'a dyn OfferingRepository,
     meetings: &'a dyn MeetingRepository,
     gift_aid: &'a dyn GiftAidRepository,
     amendments: &'a dyn AmendmentRepository,
-    gasds_claims: &'a dyn GasdsClaimRepository,
     signing_policy: SigningPolicy,
     audit: AuditLog<'a>,
 }
 
 impl<'a> OfferingService<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         offerings: &'a dyn OfferingRepository,
         meetings: &'a dyn MeetingRepository,
         gift_aid: &'a dyn GiftAidRepository,
         amendments: &'a dyn AmendmentRepository,
-        gasds_claims: &'a dyn GasdsClaimRepository,
         audit_repo: &'a dyn AuditRepository,
     ) -> Self {
         OfferingService {
@@ -98,7 +117,6 @@ impl<'a> OfferingService<'a> {
             meetings,
             gift_aid,
             amendments,
-            gasds_claims,
             signing_policy: SigningPolicy::default(),
             audit: AuditLog::new(audit_repo),
         }
@@ -184,10 +202,11 @@ impl<'a> OfferingService<'a> {
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn list_offerings(&self, actor: &User, meeting_id: Uuid) -> AppResult<Vec<Offering>> {
         ViewPermission::ReadOfferings.check(actor)?;
-        Ok(self
+        let stored = self
             .offerings
             .list_by_meeting(meeting_id, None, None)
-            .await?)
+            .await?;
+        apply_approved_amendments(self.amendments, stored).await
     }
 
     /// # Errors
@@ -246,10 +265,11 @@ impl<'a> OfferingService<'a> {
         limit: Option<u32>,
     ) -> AppResult<Vec<Offering>> {
         ViewPermission::ReadOfferings.check(actor)?;
-        Ok(self
+        let stored = self
             .offerings
             .list_by_statuses(vec![OfferingStatus::Locked], limit)
-            .await?)
+            .await?;
+        apply_approved_amendments(self.amendments, stored).await
     }
 
     /// # Errors
@@ -771,34 +791,54 @@ impl<'a> OfferingService<'a> {
         &self,
         actor: &User,
         offering_id: Uuid,
-        config: &GasdsConfig,
-    ) -> AppResult<GasdsResult> {
-        ViewPermission::ReadOfferings.check(actor)?;
+    ) -> AppResult<GasdsPreview> {
         let offering = self
             .get_offering(actor, offering_id)
             .await?
             .ok_or_else(|| crate::error::AppError::NotFound("offering not found".into()))?;
-        let tax_year =
-            offering_domain::tax_year::TaxYear::from_date(offering.created_at().date_naive());
-        let existing_claims = self.gasds_claims.list_by_tax_year(tax_year.clone()).await?;
-        let claimed_ga: Money = existing_claims
+        // A declaration may have started years before either the collection
+        // or the entry date. Check its window against each collection day.
+        let donors: HashSet<_> = offering
+            .donations()
             .iter()
-            .filter(|c| {
-                c.status != offering_domain::entities::gasds_claim::GasdsClaimStatus::Rejected
-            })
-            .map(|c| c.gift_aid_claimed)
-            .try_fold(Money::zero(), |acc, ga| acc.add(&ga))?;
-        let mut config_with_claimed = config.clone();
-        config_with_claimed.gift_aid_claimed = claimed_ga;
-        // Phase 3.6: the ceiling derives from the offering's tax year, never
-        // from a hardcoded modern default carried by the caller's config.
-        config_with_claimed.annual_limit = GasdsConfig::for_tax_year(&tax_year).annual_limit;
-        let declarations = self.gift_aid.list_by_tax_year(tax_year, None, None).await?;
-        Ok(GasdsCalculator::calculate_offering(
-            &offering,
-            &declarations,
-            &config_with_claimed,
-        )?)
+            .filter_map(|d| d.donor_id)
+            .collect();
+        let mut declarations = Vec::new();
+        for donor in donors {
+            declarations.extend(self.gift_aid.list_by_donor(donor, None, None).await?);
+        }
+        let mut preview = GasdsPreview {
+            note: "Per-gift preview before banking, matching and annual limits. Use Claims readiness for the remaining claimable amount.",
+            eligible_amount: Money::zero(),
+            excluded_amount: Money::zero(),
+            evaluations: Vec::with_capacity(offering.donations().len()),
+        };
+        for gift in offering.donations() {
+            let eval = GasdsCalculator::evaluate_donation(gift, &declarations)?;
+            preview.eligible_amount = preview.eligible_amount.add(&eval.eligible_amount)?;
+            preview.excluded_amount = preview.excluded_amount.add(&eval.excluded_amount)?;
+            let exclusion_reason = eval.exclusion_reason.map(|reason| match reason {
+                ExclusionReason::NamedWithGiftAid => {
+                    "A Gift Aid declaration covers this gift".into()
+                }
+                ExclusionReason::OverThirtyPounds => format!(
+                    "Gift exceeds the £{} limit on its collection date",
+                    per_donation_limit_pence(gift.date) / 100
+                ),
+                other => other.to_string(),
+            });
+            preview.evaluations.push(GasdsGiftPreview {
+                donation_id: gift.id,
+                date: gift.date,
+                classification: gift.classification,
+                amount: gift.amount,
+                eligible_amount: eval.eligible_amount,
+                excluded_amount: eval.excluded_amount,
+                eligible: eval.eligible,
+                exclusion_reason,
+            });
+        }
+        Ok(preview)
     }
 
     /// # Errors

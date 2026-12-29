@@ -56,8 +56,9 @@ impl ViewPermission {
                 Role::Bookkeeper,
                 Role::Trustee,
             ],
-            ViewPermission::ReadDonors | ViewPermission::ReadMeetings => {
-                &[Role::Admin, Role::Counter, Role::Trustee]
+            ViewPermission::ReadDonors => &[Role::Admin, Role::Counter, Role::Trustee],
+            ViewPermission::ReadMeetings => {
+                &[Role::Admin, Role::Counter, Role::Trustee, Role::Checker]
             }
             ViewPermission::ReadGiftAid | ViewPermission::ReadGasdsClaims => {
                 &[Role::Admin, Role::GiftAid, Role::Trustee]

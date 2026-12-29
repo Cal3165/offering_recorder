@@ -3,11 +3,14 @@ use crate::SharedPool;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use offering_domain::donation_type::DonationType;
+use offering_domain::entities::amendment::AmendmentChange;
 use offering_domain::entities::cash_denomination::{CashTotal, Denomination};
 use offering_domain::entities::donation::{Donation, DonationClassification};
 use offering_domain::money::Money;
 use offering_domain::payment_method::PaymentMethod;
-use offering_persistence::{DonationRepository, RepoError, RepoResult};
+use offering_persistence::{
+    DonationHistory, DonationRepository, RepoError, RepoResult, RetainedDonation,
+};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Pool, Row, Sqlite};
 use uuid::Uuid;
@@ -225,6 +228,76 @@ impl DonationRepository for SqliteDonationRepository {
                 .await
                 .map_err(map_db_err)?;
         self.attach_breakdowns(rows).await
+    }
+
+    async fn retention_history(&self, donor_id: Option<Uuid>) -> RepoResult<DonationHistory> {
+        let mut tx = self.pool.get().begin().await.map_err(map_db_err)?;
+        // The evidence triggers include donations, amendments and declarations.
+        // Take the revision in the same snapshot as the retention history.
+        let evidence_revision =
+            sqlx::query_scalar("SELECT revision FROM gasds_evidence WHERE singleton = 1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+        let mut gifts = std::collections::BTreeMap::<Uuid, RetainedDonation>::new();
+        let mut retain = |row: &SqliteRow, gift: &Donation| {
+            // A change of ownership can reuse an ID. Scope by donor before
+            // taking the latest date so neither owner loses their history.
+            if donor_id.is_some() && donor_id != gift.donor_id {
+                return;
+            }
+            if gifts
+                .get(&gift.id)
+                .is_some_and(|prior| prior.date > gift.date)
+            {
+                return;
+            }
+            gifts.insert(
+                gift.id,
+                RetainedDonation {
+                    id: gift.id,
+                    date: gift.date,
+                    offering_number: row.get("offering_number"),
+                    donation_type: gift.donation_type,
+                    payment_method: gift.payment_method,
+                },
+            );
+        };
+        let originals = sqlx::query(
+            "SELECT d.*, o.offering_number FROM donations d
+             JOIN offerings o ON o.id = d.offering_id
+             WHERE ? IS NULL OR d.donor_id = ?",
+        )
+        .bind(donor_id)
+        .bind(donor_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        for row in originals {
+            retain(&row, &row_to_donation(&row)?);
+        }
+        // Unlike a current ledger, removals never shorten retention.
+        let amendments = sqlx::query(
+            r#"SELECT a.changes, o.offering_number FROM amendments a
+               JOIN offerings o ON o.id = a.offering_id
+               WHERE a.status = '"Approved"' ORDER BY a.offering_id, a.approval_seq"#,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        for row in amendments {
+            let changes: Vec<AmendmentChange> = from_json(row.get("changes"))?;
+            for change in changes {
+                if let AmendmentChange::AddDonation(gift) = change {
+                    retain(&row, &gift);
+                }
+            }
+        }
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(DonationHistory {
+            donations: gifts.into_values().collect(),
+            evidence_revision,
+        })
     }
 
     async fn delete_by_offering(&self, offering_id: Uuid) -> RepoResult<()> {

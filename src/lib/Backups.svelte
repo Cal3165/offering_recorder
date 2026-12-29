@@ -19,6 +19,8 @@
   let showPassphrase = $state(false);
   let showConfirm = $state(false);
   let ackUnencrypted = $state(false);
+  // Match Rust str::trim().is_empty(), including U+0085 (JS trim differs).
+  const plaintext = $derived(/^\p{White_Space}*$/u.test(passphrase));
   let modalError = $state("");
   let modalBusy = $state(false);
   let passphraseInput = $state<HTMLInputElement | null>(null);
@@ -40,7 +42,7 @@
   async function refresh() {
     error = "";
     try {
-      backups = await listBackups();
+      backups = await listBackups(true);
     } catch (e) {
       error = String(e);
     }
@@ -78,7 +80,7 @@
       modalError = "Passphrases do not match.";
       return;
     }
-    if (!passphrase && !ackUnencrypted) {
+    if (plaintext && !ackUnencrypted) {
       modalError = "Tick the acknowledgement to create an unencrypted backup.";
       return;
     }
@@ -87,7 +89,7 @@
     try {
       const b = await createBackup(passphrase);
       modal = null;
-      ok = `Backup created (${(b.size_bytes ?? 0) / 1024} KB)${passphrase ? " — encrypted" : ""}`;
+      ok = `Backup created (${(b.size_bytes ?? 0) / 1024} KB) — ${b.encryption_enabled ? "encrypted" : "unencrypted"}`;
       await refresh();
     } catch (e) {
       modalError = String(e);
@@ -139,7 +141,7 @@
     }
   }
 
-  const completed = $derived(backups.filter((b) => b.status === "Completed"));
+  const completed = $derived(backups.filter((b) => !b.is_automatic && b.status === "Completed"));
   // Backend lists newest-first (ORDER BY created_at DESC): the last backup
   // is the first entry, not the last (review R14).
   const lastBackup = $derived(completed.length > 0 ? completed[0] : null);
@@ -151,8 +153,8 @@
 
 <div class="card">
   <h1>Backups</h1>
-  <p class="muted">Backups are stored as self-contained SQLite files in your app data directory.</p>
-  <p class="muted">Backups can be encrypted with a passphrase (AES-256-GCM); an empty passphrase produces an unencrypted backup. Each backup is retained for 7 years (HMRC Gift Aid / GASDS evidence requirements).</p>
+  <p class="muted">To recover a backup from another installation, copy its .sqlite or .sqlite.enc file into the backups folder in the app data directory and reopen this screen. The file will be validated before restore.</p>
+  <p class="muted">Use a passphrase to encrypt a backup. Blank or whitespace-only passphrases create unencrypted files. Manual backups have a seven-year retention date. Cleanup skips safety copies and recovered files with no known expiry.</p>
   <div class="row">
     {#if overdue}
       <span class="badge error-badge">
@@ -187,7 +189,7 @@
         {#each backups as b (b.id)}
           <tr>
             <td>{new Date(b.created_at).toLocaleString()}</td>
-            <td>{b.status}</td>
+            <td>{b.is_automatic ? "Pre-restore safety copy" : b.status} · {b.encryption_enabled ? "Encrypted" : "Plaintext"}</td>
             <td>{b.size_bytes ? `${(b.size_bytes / 1024).toFixed(1)} KB` : ""}</td>
             <td>{b.retained_until ? new Date(b.retained_until).toLocaleDateString() : "—"}</td>
             <td class="muted backup-path">{b.backup_path}</td>
@@ -261,7 +263,7 @@
             </button>
           </div>
         </div>
-        {#if !passphrase}
+        {#if plaintext}
           <label>
             <input type="checkbox" bind:checked={ackUnencrypted} />
             <span>I understand this backup will be UNENCRYPTED</span>
@@ -269,7 +271,7 @@
         {/if}
         {#if modalError}<div class="error" role="alert">{modalError}</div>{/if}
         <div class="row">
-          <button onclick={submitCreate} disabled={modalBusy || (!passphrase && !ackUnencrypted)}>
+          <button onclick={submitCreate} disabled={modalBusy || (plaintext && !ackUnencrypted)}>
             {modalBusy ? "Creating…" : "Create backup"}
           </button>
           <button class="secondary" onclick={closeModal}>Cancel</button>

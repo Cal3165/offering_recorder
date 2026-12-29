@@ -9,12 +9,12 @@ use offering_domain::entities::amendment::{Amendment, AmendmentChange};
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_amendments(
     state: State<'_, AppState>,
     offering_id: String,
 ) -> Result<Vec<Amendment>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&offering_id)?;
     state
         .services
@@ -27,14 +27,14 @@ pub async fn list_amendments(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_amendment(
     state: State<'_, AppState>,
     offering_id: String,
     reason: String,
     changes: Vec<AmendmentChange>,
 ) -> Result<Amendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     check_char_len(&reason, MAX_REASON_CHARS, "reason").map_err(AppErrorDto::from)?;
     let id = parse_uuid(&offering_id)?;
     state
@@ -48,13 +48,13 @@ pub async fn create_amendment(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sign_amendment_counter(
     state: State<'_, AppState>,
     amendment_id: String,
     guest_name: Option<String>,
 ) -> Result<Amendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -67,13 +67,13 @@ pub async fn sign_amendment_counter(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sign_amendment_checker(
     state: State<'_, AppState>,
     amendment_id: String,
     guest_name: Option<String>,
 ) -> Result<Amendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -86,12 +86,12 @@ pub async fn sign_amendment_checker(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn approve_amendment(
     state: State<'_, AppState>,
     amendment_id: String,
 ) -> Result<Amendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -104,12 +104,12 @@ pub async fn approve_amendment(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn withdraw_amendment_signature(
     state: State<'_, AppState>,
     amendment_id: String,
 ) -> Result<Amendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -122,12 +122,12 @@ pub async fn withdraw_amendment_signature(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn delete_amendment(
     state: State<'_, AppState>,
     amendment_id: String,
 ) -> Result<(), AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services

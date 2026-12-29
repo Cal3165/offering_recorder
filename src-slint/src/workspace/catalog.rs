@@ -218,6 +218,11 @@ const DECLARATION_AMENDMENT: Field = field!(
     DeclarationAmendments
 );
 const BUILDING: Field = field!("building", "Community building *", Buildings);
+const CLAIM_BUILDING: Field = field!(
+    "building",
+    "Building (leave blank for nationwide)",
+    Buildings
+);
 const USER: Field = field!("user", "User *", Users);
 const DEPOSIT: Field = field!("deposit", "Bank deposit *", Deposits);
 const CLAIM: Field = field!("claim", "GASDS claim *", Claims);
@@ -556,18 +561,22 @@ pub const SECTIONS: &[(&str, &[Operation])] = &[
                 exportable = true
             ),
             op!(
+                "donor_import",
+                "Import donors from CSV",
+                "Import CSV",
+                [
+                    field!("file", "CSV file path *", File),
+                    BASIS_REQ,
+                    field!("confirm_row", "Optional row to confirm as a separate donor")
+                ],
+                confirm = "Import the batch, or only the confirmed row if specified?"
+            ),
+            op!(
                 "donor_export",
                 "Subject-access report",
                 "Generate GDPR report",
                 [DONOR],
                 exportable = true
-            ),
-            op!(
-                "donor_import",
-                "Import donors from CSV",
-                "Import CSV",
-                [field!("file", "CSV file path *", File), BASIS_REQ],
-                confirm = "Import all donor rows from this CSV file?"
             ),
         ],
     ),
@@ -757,7 +766,7 @@ pub const SECTIONS: &[(&str, &[Operation])] = &[
                 "claim_readiness",
                 "GASDS readiness",
                 "Check readiness",
-                [YEAR]
+                [YEAR, CLAIM_BUILDING]
             ),
             op!(
                 "claim_new",
@@ -773,7 +782,8 @@ pub const SECTIONS: &[(&str, &[Operation])] = &[
                             ("CommunityBuildings", "Community buildings")
                         ],
                         "Nationwide"
-                    )
+                    ),
+                    CLAIM_BUILDING
                 ]
             ),
             op!(
@@ -986,7 +996,7 @@ pub fn visible_sections(actor: &User) -> Vec<(i32, &'static str)> {
         list.push((0, "Offering entry"));
     }
     list.push((1, "Overview"));
-    if ViewPermission::ReadMeetings.check(actor).is_ok() || can_manage_gift_aid(actor) {
+    if can_manage_donors(actor) || can_manage_gift_aid(actor) {
         list.push((2, "Meetings"));
     }
     if can_sign_offering(actor) {
@@ -1037,11 +1047,23 @@ pub fn section_names() -> Vec<&'static str> {
         .collect()
 }
 
-pub fn action_names(section: i32) -> Vec<&'static str> {
+pub fn can_export_subject(actor: &User) -> bool {
+    can_manage_donors(actor) && can_run_claim_reports(actor)
+}
+
+// Subject-access export is last in each menu so hiding it preserves the
+// operation indices used by the form callbacks.
+pub fn action_names(section: i32, allow_export: bool) -> Vec<&'static str> {
     usize::try_from(section.saturating_sub(1))
         .ok()
         .and_then(|index| SECTIONS.get(index))
-        .map(|(_, operations)| operations.iter().map(|op| op.title).collect())
+        .map(|(_, operations)| {
+            operations
+                .iter()
+                .filter(|op| allow_export || op.id != "donor_export")
+                .map(|op| op.title)
+                .collect()
+        })
         .unwrap_or_default()
 }
 

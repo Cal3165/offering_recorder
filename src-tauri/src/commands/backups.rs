@@ -1,4 +1,3 @@
-use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
 
 use crate::commands::AppState;
@@ -20,13 +19,13 @@ fn internal_dir_error(e: &tauri::Error) -> AppErrorDto {
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_backup(
     state: State<'_, AppState>,
     app: AppHandle,
     passphrase: String,
 ) -> Result<Backup, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     check_byte_len(&passphrase, MAX_PASSPHRASE_BYTES, "passphrase").map_err(AppErrorDto::from)?;
     let backup_dir = app
         .path()
@@ -44,26 +43,30 @@ pub async fn create_backup(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
-pub async fn list_backups(state: State<'_, AppState>) -> Result<Vec<Backup>, AppErrorDto> {
-    let actor = with_actor!(state);
-    state
-        .services
-        .backups
-        .list_backups(&actor)
-        .await
-        .map_err(AppErrorDto::from)
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_backups(
+    state: State<'_, AppState>,
+    include_safety: Option<bool>,
+) -> Result<Vec<Backup>, AppErrorDto> {
+    let (_operation, actor) = with_actor!(state);
+    let backups = &state.services.backups;
+    if include_safety.unwrap_or(false) {
+        backups.restore_choices(&actor).await
+    } else {
+        backups.list_backups(&actor).await
+    }
+    .map_err(AppErrorDto::from)
 }
 
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn prune_expired_backups(state: State<'_, AppState>) -> Result<usize, AppErrorDto> {
     // Same permission as backup creation (`can_backup`: Admin or Trustee —
     // enforced in the service). Deletion here is expiry-driven with a
     // keep-2-latest safety floor, not arbitrary destruction.
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .backups
@@ -72,25 +75,10 @@ pub async fn prune_expired_backups(state: State<'_, AppState>) -> Result<usize, 
         .map_err(AppErrorDto::from)
 }
 
-/// RAII guard for the `restoring` flag: cleared on drop, so a panic between
-/// claim and release cannot leave every command locked out until restart
-/// (review R10).
-struct RestoreGuard<'a> {
-    flag: &'a Mutex<bool>,
-}
-
-impl Drop for RestoreGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.flag.lock() {
-            *guard = false;
-        }
-    }
-}
-
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn restore_backup(
     state: State<'_, AppState>,
     app: AppHandle,
@@ -98,15 +86,12 @@ pub async fn restore_backup(
     passphrase: String,
 ) -> Result<(), AppErrorDto> {
     check_byte_len(&passphrase, MAX_PASSPHRASE_BYTES, "passphrase").map_err(AppErrorDto::from)?;
-    // Authenticate directly. We cannot use `with_actor!` here because it rejects
-    // every request once the `restoring` flag is raised, and this command is the
-    // one that raises it. The shared helper still re-fetches the session user
-    // and enforces `is_active`, reporting auth failures as `unauthorized`
-    // (plan Phase 1.2 — never plain strings, which miscarry as `validation`).
-    let actor = crate::commands::actor_unchecked_restore_flag(&state)
+    // The fair write lock drains existing commands and stops new readers.
+    // Authenticate after the drain so a queued restore cannot reuse a stale session.
+    let _exclusive = state.operations.write().await;
+    let actor = super::session_actor(&state)
         .await
         .map_err(AppErrorDto::from)?;
-
     let app_data = app
         .path()
         .app_data_dir()
@@ -114,88 +99,24 @@ pub async fn restore_backup(
     let db_path = app_data.join("offering_recorder.sqlite");
     let safety_dir = app_data.join("pre_restore");
 
-    // Only backups created by this app (the app's backups directory) may be
-    // restored; an arbitrary caller-supplied path must not be read and
-    // decrypted into place (review R10).
-    let backups_dir = app_data.join("backups");
-    let candidate = std::path::PathBuf::from(&backup_path);
-    // Generic messages: canonicalize errors name OS paths, which must not
-    // reach the WebView (plan Phase 8.1); details go to the log.
-    let resolved = candidate.canonicalize().map_err(|e| {
-        tracing::error!(detail = %e, "backup file not found");
-        AppErrorDto {
-            code: "not-found".into(),
-            message: "backup file not found".into(),
-        }
+    let resolved = offering_infrastructure::backup::resolve_restore_path(
+        &app_data,
+        std::path::Path::new(&backup_path),
+    )
+    .map_err(|_| AppErrorDto {
+        code: "validation".into(),
+        message: "Choose an existing backup or a pre-restore safety copy.".into(),
     })?;
-    let allowed_dir = backups_dir.canonicalize().map_err(|e| {
-        tracing::error!(detail = %e, "backups directory not available");
-        AppErrorDto {
-            code: "internal".into(),
-            message: "backups directory not available".into(),
-        }
-    })?;
-    if !resolved.starts_with(&allowed_dir) {
-        return Err(AppErrorDto {
-            code: "validation".into(),
-            message: "backup file is outside the application's backups directory".into(),
-        });
-    }
-
-    // Atomically claim the restore lock: check-and-set in a single lock
-    // acquisition so two concurrent `restore_backup` calls cannot both pass
-    // the guard. Every other database-touching command already bails via
-    // `with_actor!` while this flag is set.
-    {
-        let mut guard = state.restoring.lock().map_err(AppErrorDto::from)?;
-        if *guard {
-            return Err(AppErrorDto {
-                code: "conflict".into(),
-                message: "a backup restore is already in progress; please retry shortly".into(),
-            });
-        }
-        *guard = true;
-    }
-    let restore_guard = RestoreGuard {
-        flag: &state.restoring,
-    };
-
-    let outcome = async {
-        state
-            .services
-            .backups
-            .validate_backup(&actor, &resolved, &passphrase)
-            .await
-            .map_err(AppErrorDto::from)?;
-        state
-            .services
-            .backups
-            .restore_backup(&actor, &db_path, &resolved, &safety_dir, &passphrase)
-            .await
-            .map_err(AppErrorDto::from)?;
-        // No reopen needed: the storage layer already installed the validated,
-        // migrated pool into the shared handle (draining the displaced one),
-        // and every repository observes the swap through that handle.
-        // Previously a second lazy pool was swapped in here, discarding the
-        // validated one (review O23).
-        Ok::<(), AppErrorDto>(())
-    }
-    .await;
-
-    if outcome.is_ok() {
-        // The restored database may belong to a different organisation or have a
-        // different user table; the in-memory session user must not survive the
-        // swap, otherwise the old identity (with its roles) could be used against
-        // the new data. Force a re-login. Cleared while the restoring flag is
-        // still held so no command can slip through with a stale identity
-        // between release and clear (review R10).
-        *state
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-    // On failure the database was not swapped, so the existing session stays
-    // valid; the flag is released by dropping `restore_guard` last.
-    drop(restore_guard);
-    outcome
+    state
+        .services
+        .backups
+        .restore_backup(&actor, &db_path, &resolved, &safety_dir, &passphrase)
+        .await
+        .map_err(AppErrorDto::from)?;
+    // The restored database may have a different user table.
+    *state
+        .session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    Ok(())
 }

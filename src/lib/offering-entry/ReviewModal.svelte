@@ -139,8 +139,8 @@
       <li class={cashReconciled ? 'check-item' : 'check-item bad'}>
         {cashReconciled ? '✓ Cash reconciles' : `✕ Cash doesn't reconcile (${fmtPence(Math.abs(cashDiff))} difference)`}
       </li>
-      <li class={offering.attendance ? 'check-item' : 'check-item bad'}>
-        {offering.attendance ? '✓ Attendance entered' : '✕ Attendance missing'}
+      <li class={offering.attendance !== null ? 'check-item' : 'check-item bad'}>
+        {offering.attendance !== null ? '✓ Attendance entered' : '✕ Attendance missing'}
       </li>
       <li class={blockingIssues.length === 0 ? 'check-item' : 'check-item bad'}>
         {blockingIssues.length === 0 ? '✓ No blocking validation errors' : `✕ ${blockingIssues.length} validation ${blockingIssues.length === 1 ? 'error' : 'errors'} to resolve`}

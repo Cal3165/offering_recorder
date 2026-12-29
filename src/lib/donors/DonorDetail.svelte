@@ -60,9 +60,11 @@
 
   // UK GDPR lawful basis display state, synced from the donor prop (also
   // correct if the parent ever reuses this component without remounting).
+  let taxpayer = $state<Donor["donor_type"]>("Unknown");
   let basis = $state<LawfulBasis | null>(null);
   let notice = $state<string | null>(null);
   $effect(() => {
+    taxpayer = donor.donor_type;
     basis = donor.lawful_basis;
     notice = donor.privacy_notice_version;
   });
@@ -71,7 +73,7 @@
   let basisSaving = $state(false);
 
   async function submitBasis() {
-    if (!eBasis) return;
+    if (!canManageDonor || (!eBasis && taxpayer === donor.donor_type)) return;
     error = "";
     basisSaving = true;
     try {
@@ -79,15 +81,15 @@
         first_name: donor.first_name,
         last_name: donor.last_name,
         preferred_name: donor.preferred_name,
-        donor_type: donor.donor_type,
+        donor_type: taxpayer,
         address_line1: donor.address?.line1 ?? null,
         address_line2: donor.address?.line2 ?? null,
         address_line3: donor.address?.line3 ?? null,
         postcode: donor.address?.postcode ?? null,
         email: donor.email,
         phone: donor.phone,
-        lawful_basis: eBasis,
-        privacy_notice_version: eNotice.trim() || null,
+        lawful_basis: eBasis || null,
+        privacy_notice_version: eBasis ? eNotice.trim() || null : null,
       });
       basis = updated.lawful_basis;
       notice = updated.privacy_notice_version;
@@ -111,10 +113,7 @@
   );
   const canGiftAid = $derived(user.roles.roles.includes("Admin") || user.roles.roles.includes("GiftAid"));
   const canGdpr = $derived(
-    user.roles.roles.includes("Admin") ||
-      user.roles.roles.includes("GiftAid") ||
-      user.roles.roles.includes("Bookkeeper") ||
-      user.roles.roles.includes("Trustee"),
+    canManageDonor && (canGiftAid || user.roles.roles.includes("Bookkeeper") || user.roles.roles.includes("Trustee")),
   );
 
   function fourYearsAgo(): string {
@@ -370,13 +369,22 @@
   <div class="row"><button class="secondary" onclick={onClose}>Close</button></div>
   {#if error}<p class="error">{error}</p>{/if}
   <p class="muted">UK status: {donor.donor_type}</p>
-  {#if basis}
-    <p class="muted">Lawful basis: {basis}{#if notice} · Privacy notice: {notice}{/if}</p>
-  {:else}
-    <p class="error">Lawful basis not recorded — complete it below so this donor's data has a UK GDPR basis.</p>
-  {/if}
   {#if canManageDonor}
+    {#if basis}
+      <p class="muted">Lawful basis: {basis}{#if notice} · Privacy notice: {notice}{/if}</p>
+    {:else}
+      <p class="error">Lawful basis not recorded — complete it below so this donor's data has a UK GDPR basis.</p>
+    {/if}
     <div class="row">
+      <div class="field">
+        <label for="donor-taxpayer">Taxpayer status</label>
+        <select id="donor-taxpayer" value={taxpayer} disabled={basisSaving}
+          onchange={(e) => (taxpayer = e.currentTarget.value as Donor["donor_type"])}>
+          <option value="Unknown">Unknown</option>
+          <option value="Uk">UK</option>
+          <option value="NonUk">Non-UK</option>
+        </select>
+      </div>
       <div class="field">
         <label for="donor-basis">Lawful basis</label>
         <select id="donor-basis" bind:value={eBasis}>
@@ -391,7 +399,7 @@
         <label for="donor-notice">Privacy notice version</label>
         <input id="donor-notice" bind:value={eNotice} disabled={!eBasis} placeholder={eBasis ? "e.g. v2 — Jan 2026" : "Choose a lawful basis first"} />
       </div>
-      <button onclick={submitBasis} disabled={!eBasis || basisSaving}>{basisSaving ? "Saving…" : "Save basis"}</button>
+      <button onclick={submitBasis} disabled={(!eBasis && taxpayer === donor.donor_type) || basisSaving}>{basisSaving ? "Saving…" : "Save donor details"}</button>
     </div>
     {#if !eBasis}<p class="muted">Choose a lawful basis to record or change it; the notice version is only sent with a basis.</p>{/if}
   {/if}
@@ -526,7 +534,7 @@
         </div>
       {/if}
       {#if donor.donor_type === "Unknown"}
-        <div class="error">This donor's UK/non-UK status is unknown. Set it on the donor before creating a declaration.</div>
+        <div class="error">This donor's UK/non-UK status is unknown. {canManageDonor ? "Save the taxpayer status above before creating a declaration." : "Ask a donor manager to confirm the taxpayer status before creating a declaration."}</div>
       {/if}
       <div class="row" style="margin-top:0.6rem;">
         <button onclick={submitDeclaration} disabled={donor.donor_type === "Unknown"}>Create declaration</button>

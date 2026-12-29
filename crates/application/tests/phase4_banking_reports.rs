@@ -4,34 +4,27 @@ use offering_domain::entities::amendment::AmendmentChange;
 use offering_domain::entities::donation::Donation;
 use offering_domain::money::Money;
 
-/// IIF balance check: every donation's SPL legs must net to zero and the TRNS
-/// legs must total the expected pence, with the collection dates rendered.
-#[allow(clippy::cast_precision_loss)]
-fn assert_iif_balanced(iif: &str, expected_pence: i64, dates: &[&str]) {
-    let spl_total: f64 = iif
-        .lines()
-        .filter(|line| line.starts_with("SPL\t"))
-        .filter_map(|line| line.split('\t').nth(6))
-        .filter_map(|amount| amount.parse::<f64>().ok())
-        .sum();
-    assert!(
-        spl_total.abs() < 0.001,
-        "each donation's SPL legs must balance, got {spl_total}"
-    );
-    let trns_total: f64 = iif
-        .lines()
-        .filter(|line| line.starts_with("TRNS\t"))
-        .filter_map(|line| line.split('\t').nth(6))
-        .filter_map(|amount| amount.parse::<f64>().ok())
-        .sum();
-    let expected = expected_pence as f64 / 100.0;
-    assert!(
-        (trns_total - expected).abs() < 0.001,
-        "IIF must total £{expected:.2}, got £{trns_total:.2}"
-    );
-    for date in dates {
-        assert!(iif.contains(date), "IIF must render collection date {date}");
+/// Compare each complete journal to the expected collection date and amount.
+fn assert_iif_balanced(iif: &str, expected: &[(&str, &str)]) {
+    let mut lines = iif.lines().skip(3);
+    for &(date, amount) in expected {
+        let debit: Vec<_> = lines.next().unwrap().split('\t').collect();
+        let credit: Vec<_> = lines.next().unwrap().split('\t').collect();
+        assert_eq!(debit.len(), 8);
+        assert_eq!(credit.len(), 8);
+        assert_eq!(
+            (debit[0], debit[3], debit[4]),
+            ("TRNS", date, "Undeposited Funds")
+        );
+        assert_eq!(
+            (credit[0], credit[3], credit[4]),
+            ("SPL", date, "Donations")
+        );
+        assert_eq!(debit[6], amount);
+        assert_eq!(credit[6], format!("-{amount}"));
+        assert_eq!(lines.next(), Some("ENDTRNS"));
     }
+    assert_eq!(lines.next(), None);
 }
 
 // Plan Phase 4.1: deposit snapshots and banking candidates must see the
@@ -144,6 +137,8 @@ async fn post_deposit_amendment_diverges_until_rebank() {
     // Extra cash counted after banking.
     let mut extra_breakdown = CashTotal::new();
     extra_breakdown.set(Denomination::Note500p, 2);
+    let mut recounted = extra_breakdown.clone();
+    recounted.set(Denomination::Note1000p, 2);
     let extra = Donation::loose_cash(offering.id(), extra_breakdown).unwrap();
     assert_eq!(extra.amount.pence(), 1000);
     approve_offering_amendment(
@@ -151,7 +146,10 @@ async fn post_deposit_amendment_diverges_until_rebank() {
         &admin,
         offering.id(),
         "extra cash found",
-        vec![AmendmentChange::AddDonation(extra)],
+        vec![
+            AmendmentChange::AddDonation(extra),
+            AmendmentChange::SetCashDenominations(recounted),
+        ],
         "p4b_counter",
         "p4b_checker",
     )
@@ -289,7 +287,7 @@ async fn backdated_donations_agree_across_reports() {
         .iif_export(&admin, apr5, apr6)
         .await
         .unwrap();
-    assert_iif_balanced(&iif, total, &["04/05/2026", "04/06/2026"]);
+    assert_iif_balanced(&iif, &[("04/05/2026", "10.00"), ("04/06/2026", "25.00")]);
 
     // 5 April belongs to the tax year starting 2025; 6 April starts 2026.
     let ty25 = TaxYear::new(2025);

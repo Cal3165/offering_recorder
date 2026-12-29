@@ -9,8 +9,9 @@ use offering_domain::entities::user::User;
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn needs_bootstrap(state: State<'_, AppState>) -> Result<bool, AppErrorDto> {
+    let _operation = super::operation(&state).map_err(AppErrorDto::from)?;
     state
         .services
         .auth
@@ -26,13 +27,14 @@ pub async fn needs_bootstrap(state: State<'_, AppState>) -> Result<bool, AppErro
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bootstrap(
     state: State<'_, AppState>,
     username: String,
     password: String,
     display_name: String,
 ) -> Result<User, AppErrorDto> {
+    let _operation = super::operation(&state).map_err(AppErrorDto::from)?;
     check_byte_len(&password, MAX_PASSWORD_BYTES, "password").map_err(AppErrorDto::from)?;
     let user = state
         .services
@@ -50,12 +52,13 @@ pub async fn bootstrap(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn login(
     state: State<'_, AppState>,
     username: String,
     password: String,
 ) -> Result<User, AppErrorDto> {
+    let _operation = super::operation(&state).map_err(AppErrorDto::from)?;
     check_byte_len(&password, MAX_PASSWORD_BYTES, "password").map_err(AppErrorDto::from)?;
     let user = state
         .services
@@ -70,7 +73,7 @@ pub async fn login(
     Ok(user)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::needless_pass_by_value)]
 pub fn logout(state: State<'_, AppState>) {
     *state
@@ -82,7 +85,7 @@ pub fn logout(state: State<'_, AppState>) {
 /// Returns the login-time session snapshot without revalidating it. Real
 /// actions re-fetch the user via `actor()`, so a deactivated or deleted user
 /// still shows as "logged in" here until their next action fails (review N3).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 #[must_use]
 #[allow(clippy::needless_pass_by_value)]
 pub fn current_user(state: State<'_, AppState>) -> Option<User> {
@@ -96,9 +99,9 @@ pub fn current_user(state: State<'_, AppState>) -> Option<User> {
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_users(state: State<'_, AppState>) -> Result<Vec<User>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .auth
@@ -110,7 +113,7 @@ pub async fn list_users(state: State<'_, AppState>) -> Result<Vec<User>, AppErro
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_user(
     state: State<'_, AppState>,
     username: String,
@@ -120,7 +123,7 @@ pub async fn create_user(
     roles: RoleSet,
 ) -> Result<User, AppErrorDto> {
     check_byte_len(&password, MAX_PASSWORD_BYTES, "password").map_err(AppErrorDto::from)?;
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .auth
@@ -139,14 +142,14 @@ pub async fn create_user(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn set_password(
     state: State<'_, AppState>,
     user_id: String,
     new_password: String,
 ) -> Result<User, AppErrorDto> {
     check_byte_len(&new_password, MAX_PASSWORD_BYTES, "password").map_err(AppErrorDto::from)?;
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&user_id)?;
     state
         .services
@@ -159,13 +162,13 @@ pub async fn set_password(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn set_user_active(
     state: State<'_, AppState>,
     user_id: String,
     active: bool,
 ) -> Result<User, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&user_id)?;
     state
         .services

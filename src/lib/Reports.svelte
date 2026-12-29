@@ -2,14 +2,14 @@
   import { onMount } from "svelte";
   import { bookkeepingReport, depositReport, donorReport, exportIif, gasdsReport, giftAidReport, listMeetings } from "./api";
   import type { BankDeposit, BookkeepingEntry, DonorReportEntry, GasdsReportEntry, GiftAidReportEntry, Meeting } from "./types";
-  import { depositExpectedTotals, depositHasActuals, fmtPence, localYmd } from "./types";
+  import { depositExpectedTotals, depositHasActuals, fmtPence, localYmd, taxYearFor } from "./types";
 
   let meetings = $state<Meeting[]>([]);
   let meetingId = $state<string | null>(null);
   const now = new Date();
   let start = $state(localYmd(new Date(now.getFullYear(), 0, 1)));
   let end = $state(localYmd(new Date(now.getFullYear(), 11, 31)));
-  let taxYear = $state(now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+  let taxYear = $state(taxYearFor(now));
   let error = $state("");
 
   let bk = $state<BookkeepingEntry[] | null>(null);
@@ -74,17 +74,15 @@
   onMount(async () => {
     try {
       meetings = await listMeetings();
-    } catch (e) {
-      error = String(e);
+    } catch {
+      // Meeting labels are optional for report-only users.
+      meetings = [];
     }
     applyPreset("taxyear");
   });
 
   function iso(d: Date): string {
     return localYmd(d);
-  }
-  function taxYearFor(d: Date): number {
-    return d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
   }
   function applyPreset(p: string) {
     const now = new Date();

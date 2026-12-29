@@ -4,13 +4,14 @@
     approveGasdsClaim,
     gasdsClaimReadiness,
     listGasdsClaims,
+    listCommunityBuildings,
     markGasdsClaimPrepared,
     prepareGasdsClaim,
     rejectGasdsClaim,
     submitGasdsClaimForReview,
   } from "./api";
-  import type { ClaimReadiness, GasdsClaim, GasdsClaimMethod, User } from "./types";
-  import { fmtPence, formatDateOnly } from "./types";
+  import type { CommunityBuilding, ClaimReadiness, GasdsClaim, GasdsClaimMethod, User } from "./types";
+  import { fmtPence, formatDateOnly, taxYearFor } from "./types";
 
   let { user }: { user: User } = $props();
 
@@ -21,10 +22,13 @@
     user.roles.roles.includes("Admin") || user.roles.roles.includes("GiftAid"),
   );
 
-  let taxYear = $state(2026);
+  let taxYear = $state(taxYearFor(new Date()));
+  let buildings = $state<CommunityBuilding[]>([]);
+  let building = $state("");
   let readiness = $state<ClaimReadiness | null>(null);
   let claims = $state<GasdsClaim[]>([]);
   let method = $state<GasdsClaimMethod>("Nationwide");
+  const buildingId = $derived(method === "CommunityBuildings" ? building || null : null);
   let rejectId = $state<string | null>(null);
   let rejectReasons = $state<Record<string, string>>({});
   let loadedYear = $state<number | null>(null);
@@ -45,22 +49,18 @@
     }
   }
 
-  function currentTaxYear(): number {
-    const now = new Date();
-    return now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
-  }
-
-  onMount(() => {
-    taxYear = currentTaxYear();
-    load();
-  });
+  onMount(() => { void load(); });
 
   async function fetchState(year: number) {
-    const [r, c] = await Promise.all([
-      gasdsClaimReadiness(year),
+    const selected = buildingId;
+    readiness = null;
+    const [r, c, rows] = await Promise.all([
+      method === "Nationwide" || selected ? gasdsClaimReadiness(year, selected) : null,
       listGasdsClaims(year),
+      listCommunityBuildings(),
     ]);
-    if (year !== taxYear) return;
+    if (year !== taxYear || selected !== buildingId) return;
+    buildings = rows;
     readiness = r;
     claims = c;
     loadedYear = year;
@@ -99,7 +99,7 @@
   }
 
   const prepareNew = () =>
-    runSomething(() => prepareGasdsClaim(taxYear, method));
+    runSomething(() => prepareGasdsClaim(taxYear, method, buildingId));
   const markPrepared = (id: string) =>
     runSomething(() => markGasdsClaimPrepared(id));
   const submitReview = (id: string) =>
@@ -136,9 +136,29 @@
   <div class="row">
     <div class="field">
       <label for="claims-tax-year">Tax year (starting April)</label>
-      <input id="claims-tax-year" type="number" bind:value={taxYear} min="2000" max={new Date().getFullYear() + 1} onblur={clampTaxYear} onchange={clampTaxYear} />
+      <input id="claims-tax-year" disabled={busy} type="number" bind:value={taxYear} min="2000" max={new Date().getFullYear() + 1} onblur={clampTaxYear} onchange={clampTaxYear} />
       {#if taxYearError}<span class="error">{taxYearError}</span>{/if}
     </div>
+    <div class="field">
+      <label for="claims-method">Claim type</label>
+      <select id="claims-method" disabled={busy} value={method}
+        onchange={(e) => { method = e.currentTarget.value as GasdsClaimMethod; load(); }}>
+        <option value="Nationwide">Nationwide</option>
+        <option value="CommunityBuildings">Community buildings</option>
+      </select>
+    </div>
+    {#if method === "CommunityBuildings"}
+      <div class="field">
+        <label for="claims-building">Community building</label>
+        <select id="claims-building" disabled={busy} value={building}
+          onchange={(e) => { building = e.currentTarget.value; load(); }}>
+          <option value="">Choose a building</option>
+          {#each buildings as b (b.id)}
+            <option value={b.id}>{b.name}</option>
+          {/each}
+        </select>
+      </div>
+    {/if}
     <button onclick={load} disabled={busy}>Refresh</button>
   </div>
   {#if error}<div class="error">{error}</div>{/if}
@@ -167,13 +187,6 @@
       </ul>
     {/if}
     <div class="row" style="margin-top:12px;">
-      <div class="field">
-        <label for="claims-method">Claim type</label>
-        <select id="claims-method" bind:value={method}>
-          <option value="Nationwide">Nationwide</option>
-          <option value="CommunityBuildings">Community Buildings</option>
-        </select>
-      </div>
       {#if canManage}
         <button onclick={prepareNew} disabled={busy || readiness.claimable_amount.pence <= 0}>
           Prepare draft claim
@@ -198,7 +211,7 @@
         {#each claims as c (c.id)}
           <tr>
             <td>{statusLabel(c.status)}</td>
-            <td>{c.method}</td>
+            <td>{c.community_building_id ? buildings.find((b) => b.id === c.community_building_id)?.name ?? c.community_building_id : c.method}</td>
             <td>{c.items.length}</td>
             <td>{fmtPence(c.total_amount.pence)}</td>
             <td>{fmtPence(c.matching_limit.pence)}</td>
@@ -214,6 +227,8 @@
                     <button class="secondary" onclick={() => submitReview(c.id)} disabled={busy}>Submit for review</button>
                   {:else if c.status === 'InReview'}
                     <button class="secondary" onclick={() => approve(c.id)} disabled={busy}>Approve</button>
+                  {/if}
+                  {#if c.status !== 'Approved' && c.status !== 'Rejected'}
                     {#if rejectId === c.id}
                       <input type="text" placeholder="Rejection reason" aria-label="Rejection reason" value={rejectReasons[c.id] ?? ""} oninput={(e) => (rejectReasons[c.id] = e.currentTarget.value)} />
                       <button class="danger" onclick={doReject} disabled={busy}>Confirm reject</button>

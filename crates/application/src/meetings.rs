@@ -54,12 +54,26 @@ impl<'a> MeetingService<'a> {
         Ok(meeting)
     }
 
+    fn meeting_choices(actor: &User, mut meetings: Vec<Meeting>) -> Vec<Meeting> {
+        if !can_record_offering(actor)
+            && !actor
+                .roles
+                .has(&offering_domain::entities::role::Role::Trustee)
+        {
+            for meeting in &mut meetings {
+                meeting.community_building_id = None;
+                meeting.estimated_attendance = None;
+            }
+        }
+        meetings
+    }
+
     /// # Errors
     ///
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn list_meetings(&self, actor: &User) -> AppResult<Vec<Meeting>> {
         ViewPermission::ReadMeetings.check(actor)?;
-        Ok(self.meetings.list().await?)
+        Ok(Self::meeting_choices(actor, self.meetings.list().await?))
     }
 
     /// # Errors
@@ -67,7 +81,10 @@ impl<'a> MeetingService<'a> {
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn list_active_meetings(&self, actor: &User) -> AppResult<Vec<Meeting>> {
         ViewPermission::ReadMeetings.check(actor)?;
-        Ok(self.meetings.list_active().await?)
+        Ok(Self::meeting_choices(
+            actor,
+            self.meetings.list_active().await?,
+        ))
     }
 
     /// # Errors

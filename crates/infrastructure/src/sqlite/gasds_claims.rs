@@ -29,6 +29,7 @@ pub fn row_to_gasds_claim(row: &SqliteRow) -> Result<GasdsClaim, RepoError> {
         id: row.get("id"),
         tax_year: from_json(&row.get::<String, _>("tax_year"))?,
         method: from_json(&row.get::<String, _>("method"))?,
+        community_building_id: row.get("community_building_id"),
         items,
         total_amount: super::money_from_pence(row.get("total_amount_pence"))?,
         gift_aid_claimed: super::money_from_pence(row.get("gift_aid_claimed_pence"))?,
@@ -52,10 +53,18 @@ pub fn row_to_gasds_claim(row: &SqliteRow) -> Result<GasdsClaim, RepoError> {
 
 #[async_trait]
 impl GasdsClaimRepository for SqliteGasdsClaimRepository {
-    async fn create(&self, claim: GasdsClaim) -> RepoResult<GasdsClaim> {
-        sqlx::query(
-            "INSERT INTO gasds_claims (id, tax_year, method, items, total_amount_pence, gift_aid_claimed_pence, matching_limit_pence, annual_limit_pence, claimable_amount_pence, status, created_by, created_at, prepared_by, prepared_at, submitted_at, approved_by, approved_at, rejected_by, rejected_at, rejection_reason, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    async fn evidence_revision(&self) -> RepoResult<i64> {
+        sqlx::query_scalar("SELECT revision FROM gasds_evidence WHERE singleton = 1")
+            .fetch_one(&self.pool.get())
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn create(&self, claim: GasdsClaim, evidence_revision: i64) -> RepoResult<GasdsClaim> {
+        let result = sqlx::query(
+            "INSERT INTO gasds_claims (id, tax_year, method, items, total_amount_pence, gift_aid_claimed_pence, matching_limit_pence, annual_limit_pence, claimable_amount_pence, status, created_by, created_at, prepared_by, prepared_at, submitted_at, approved_by, approved_at, rejected_by, rejected_at, rejection_reason, updated_at, community_building_id)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+             FROM gasds_evidence WHERE singleton = 1 AND revision = ?",
         )
         .bind(claim.id)
         .bind(to_json(&claim.tax_year)?)
@@ -78,9 +87,16 @@ impl GasdsClaimRepository for SqliteGasdsClaimRepository {
         .bind(claim.rejected_at)
         .bind(&claim.rejection_reason)
         .bind(claim.updated_at)
+        .bind(claim.community_building_id)
+        .bind(evidence_revision)
         .execute(&self.pool.get())
         .await
         .map_err(map_db_err)?;
+        if result.rows_affected() != 1 {
+            return Err(RepoError::Conflict(
+                "claim evidence changed during preparation; refresh and retry".into(),
+            ));
+        }
         Ok(claim)
     }
 
@@ -115,13 +131,15 @@ impl GasdsClaimRepository for SqliteGasdsClaimRepository {
         &self,
         claim: GasdsClaim,
         expected_updated_at: chrono::DateTime<chrono::Utc>,
+        evidence_revision: i64,
     ) -> RepoResult<GasdsClaim> {
         // Optimistic concurrency (plan Phase 8.1): claim transitions
         // (prepare/submit/approve/reject) are conditional on the stamp the
         // caller loaded, so two operators racing a transition conflict on
         // retry instead of last-writer-wins.
         let result = sqlx::query(
-            "UPDATE gasds_claims SET tax_year = ?, method = ?, items = ?, total_amount_pence = ?, gift_aid_claimed_pence = ?, matching_limit_pence = ?, annual_limit_pence = ?, claimable_amount_pence = ?, status = ?, prepared_by = ?, prepared_at = ?, submitted_at = ?, approved_by = ?, approved_at = ?, rejected_by = ?, rejected_at = ?, rejection_reason = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+            "UPDATE gasds_claims SET tax_year = ?, method = ?, items = ?, total_amount_pence = ?, gift_aid_claimed_pence = ?, matching_limit_pence = ?, annual_limit_pence = ?, claimable_amount_pence = ?, status = ?, prepared_by = ?, prepared_at = ?, submitted_at = ?, approved_by = ?, approved_at = ?, rejected_by = ?, rejected_at = ?, rejection_reason = ?, updated_at = ? WHERE id = ? AND updated_at = ?
+             AND (SELECT revision FROM gasds_evidence WHERE singleton = 1) = ?",
         )
         .bind(to_json(&claim.tax_year)?)
         .bind(to_json(&claim.method)?)
@@ -143,6 +161,7 @@ impl GasdsClaimRepository for SqliteGasdsClaimRepository {
         .bind(claim.updated_at)
         .bind(claim.id)
         .bind(expected_updated_at)
+        .bind(evidence_revision)
         .execute(&self.pool.get())
         .await
         .map_err(map_db_err)?;
@@ -154,7 +173,7 @@ impl GasdsClaimRepository for SqliteGasdsClaimRepository {
                 .map_err(map_db_err)?;
             if exists.is_some() {
                 return Err(RepoError::Conflict(
-                    "claim was modified by another operation; reload and retry".into(),
+                    "claim or supporting evidence changed; reload and retry".into(),
                 ));
             }
             return Err(RepoError::NotFound);
@@ -208,6 +227,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_evidence_invalidates_a_reservation_and_a_transition() {
+        use offering_domain::entities::donor::Donor;
+        use offering_domain::entities::role::RoleSet;
+        use offering_domain::entities::user::User;
+        use offering_persistence::{DonorRepository, UserRepository};
+
+        let store = crate::SqliteStore::from_pool(connect_in_memory().await.unwrap());
+        let operator = store
+            .users
+            .create(User::create("op", "Operator", None, RoleSet::admin()).unwrap())
+            .await
+            .unwrap();
+        let repo = &store.gasds_claims;
+        let mut claim = test_claim();
+        claim.created_by = operator.id;
+        let revision = repo.evidence_revision().await.unwrap();
+        let donor = store
+            .donors
+            .create(Donor::create("Jane", "Doe", None, None, None, None).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.create(claim.clone(), revision).await,
+            Err(RepoError::Conflict(_))
+        ));
+        assert!(repo.get(claim.id).await.unwrap().is_none());
+        let mut draft = repo
+            .create(claim, repo.evidence_revision().await.unwrap())
+            .await
+            .unwrap();
+        let revision = repo.evidence_revision().await.unwrap();
+        let stamp = draft.updated_at;
+        draft.prepare(operator.id).unwrap();
+        store.donors.delete(donor.id).await.unwrap();
+        assert!(matches!(
+            repo.update(draft.clone(), stamp, revision).await,
+            Err(RepoError::Conflict(_))
+        ));
+        assert_eq!(repo.get(draft.id).await.unwrap().unwrap().updated_at, stamp);
+    }
+
+    #[tokio::test]
     async fn stale_claim_transition_conflicts_instead_of_losing_writes() {
         // Phase 8.1: two operators racing a claim transition conflict on
         // retry; a transition against a deleted claim is NotFound.
@@ -225,19 +286,32 @@ mod tests {
         let repo = store.gasds_claims.clone();
         let mut claim = test_claim();
         claim.created_by = operator.id;
-        let created = repo.create(claim).await.unwrap();
+        let created = repo
+            .create(claim, repo.evidence_revision().await.unwrap())
+            .await
+            .unwrap();
 
         let first = repo.get(created.id).await.unwrap().unwrap();
         let mut winner = repo.get(created.id).await.unwrap().unwrap();
         let winner_expected = winner.updated_at;
         winner.prepare(operator.id).unwrap();
-        repo.update(winner, winner_expected).await.unwrap();
+        repo.update(
+            winner,
+            winner_expected,
+            repo.evidence_revision().await.unwrap(),
+        )
+        .await
+        .unwrap();
 
         let loser_expected = first.updated_at;
         let mut loser = first;
         loser.prepare(operator.id).unwrap();
         let err = repo
-            .update(loser, loser_expected)
+            .update(
+                loser,
+                loser_expected,
+                repo.evidence_revision().await.unwrap(),
+            )
             .await
             .expect_err("stale transition must conflict");
         assert!(
@@ -248,7 +322,11 @@ mod tests {
         let mut ghost = test_claim();
         ghost.created_by = operator.id;
         let err = repo
-            .update(ghost.clone(), ghost.updated_at)
+            .update(
+                ghost.clone(),
+                ghost.updated_at,
+                repo.evidence_revision().await.unwrap(),
+            )
             .await
             .expect_err("missing row must be NotFound");
         assert!(

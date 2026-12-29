@@ -252,6 +252,7 @@ impl<'a> AuthService<'a> {
             .get(user_id)
             .await?
             .ok_or_else(|| crate::error::AppError::NotFound("user not found".into()))?;
+        let old = crate::audit::state_json(&user);
         if active {
             user.activate();
         } else {
@@ -283,7 +284,6 @@ impl<'a> AuthService<'a> {
             }
             user.deactivate();
         }
-        let old = crate::audit::state_json(&user);
         let user = self.users.update(user).await?;
         self.audit
             .record(

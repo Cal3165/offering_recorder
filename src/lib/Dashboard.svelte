@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { listBackups, recentAuditEvents, listDeposits, listMeetings, listActiveOfferings, listLockedOfferings, giftAidReadiness } from "./api";
-  import type { AuditEvent, Backup, BankDeposit, Meeting, Offering, User } from "./types";
-  import { fmtPence, depositExpectedTotals, depositHasActuals, formatInstant } from "./types";
+  import { listBackups, recentAuditEvents, listDeposits, availableOfferingsForDeposit, listActiveOfferings, giftAidReadiness } from "./api";
+  import type { AuditEvent, Backup, BankDeposit, Offering, User } from "./types";
+  import { fmtPence, depositExpectedTotals, depositHasActuals, formatInstant, taxYearFor } from "./types";
 
   let { user, onNavigate }: { user: User; onNavigate: (view: string, offeringId?: string) => void } = $props();
 
@@ -11,8 +11,8 @@
   let backups = $state<Backup[]>([]);
   let audit = $state<AuditEvent[]>([]);
   let loaded = $state(false);
-  let error = $state("");
-  // Gift Aid deadline warnings for the current tax year (plan Phase 6.1,
+  let needBanking = $state(0);
+  // Gift Aid deadline warnings for the year due to expire (plan Phase 6.1,
   // Plan.md "donations approaching Gift Aid claim deadline"). Advisory only:
   // a failed fetch never blocks the dashboard.
   let deadlineWarnings = $state<string[]>([]);
@@ -30,57 +30,45 @@
     giftAid: roles.includes("GiftAid"),
   });
 
+  const oversight = $derived(is.admin || roles.includes("Trustee"));
+  const banking = $derived(is.admin || is.banker);
+
+  async function section<T>(name: string, read: () => Promise<T[]>): Promise<T[]> {
+    try {
+      return await read();
+    } catch (e) {
+      sectionErrors[name] = String(e);
+      return [];
+    }
+  }
+
   onMount(async () => {
-    const results = await Promise.allSettled([
-      listMeetings(),
-      listActiveOfferings(1000),
-      listLockedOfferings(2000),
-      listDeposits(),
-      listBackups(),
-      recentAuditEvents(50, 0),
+    // Only query sections available to this role. Use the banking service's
+    // reconciled candidates so an unresolved recount never appears ready.
+    const [active, candidates, dep, bk, aud] = await Promise.all([
+      is.admin || is.counter || is.checker ? section("active offerings", () => listActiveOfferings(1000)) : [],
+      banking ? section("banking candidates", availableOfferingsForDeposit) : [],
+      banking || oversight ? section("deposits", listDeposits) : [],
+      oversight ? section("backups", listBackups) : [],
+      oversight ? section("recent activity", () => recentAuditEvents(50, 0)) : [],
     ]);
-    const keys = ["meetings", "active offerings", "locked offerings", "deposits", "backups", "recent activity"] as const;
-    const values: unknown[] = [];
-    const errs: Record<string, string> = {};
-    results.forEach((r, i) => {
-      if (r.status === "fulfilled") values[i] = r.value;
-      else errs[keys[i]] = String(r.reason);
-    });
-    sectionErrors = errs;
-    const failed = Object.keys(errs);
-    error = failed.length === 6 ? `Couldn't load dashboard: ${errs[keys[0]]}` : "";
-    const [, active, locked, dep, bk, aud] = values as [
-      Meeting[], Offering[], Offering[], BankDeposit[], Backup[], AuditEvent[],
-    ];
-    // Caps bound IPC while covering realistic parish volumes.
-    offerings = ((active ?? []) as Offering[]).concat((locked ?? []) as Offering[]);
-    offerings.sort((a, b) => b.created_at.localeCompare(a.created_at));
-    deposits = (dep ?? []) as BankDeposit[];
-    backups = (bk ?? []) as Backup[];
-    audit = (aud ?? []) as AuditEvent[];
+    offerings = active.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    needBanking = candidates.length;
+    deposits = dep;
+    backups = bk;
+    audit = aud;
     loaded = true;
     // Gift Aid deadline nudge (visible only to roles that can run claim
     // reports; everyone else keeps a quiet dashboard).
-    if (is.admin || is.giftAid) {
+    if (is.admin || is.giftAid || roles.includes("Trustee") || roles.includes("Bookkeeper")) {
       try {
-        const readiness = await giftAidReadiness(currentTaxYear());
-        deadlineWarnings = readiness.warnings;
+        const readiness = await giftAidReadiness(taxYearFor(new Date()) - 4);
+        deadlineWarnings = readiness.total_amount.pence > 0 ? readiness.warnings : [];
       } catch {
         deadlineWarnings = [];
       }
     }
   });
-
-  /** UK tax year containing today (starts 6 April). */
-  function currentTaxYear(): number {
-    const now = new Date();
-    const month = now.getMonth() + 1;
-    const day = now.getDate();
-    const year = now.getFullYear();
-    return month > 4 || (month === 4 && day >= 6) ? year : year - 1;
-  }
-
-  const depositedIds = $derived(new Set(deposits.flatMap((d) => d.items.map((i) => i.offering_id))));
 
   const unfinished = $derived(
     offerings.filter(
@@ -91,9 +79,6 @@
   );
   const awaitingChecker = $derived(offerings.filter((o) => o.status === "CounterSigned"));
   const awaitingLock = $derived(offerings.filter((o) => o.status === "CheckerSigned"));
-  const readyForBanking = $derived(
-    offerings.filter((o) => o.status === "Locked" && !depositedIds.has(o.id)),
-  );
   const discrepancies = $derived(
     deposits.filter((d) => {
       const t = depositExpectedTotals(d);
@@ -127,10 +112,6 @@ const attention = $derived<AttentionItem[]>([
     ...unfinished.map((o) => ({ kind: "draft" as const, text: `Unfinished offering ${o.offering_number}`, offering: o })),
     ...discrepancies.map((d) => ({ kind: "discrepancy" as const, text: `Banking discrepancy on deposit ${d.reference ?? d.id.slice(0, 8)}`, deposit: d })),
   ]);
-
-  const needBanking = $derived(
-    is.admin || is.banker ? readyForBanking.length : 0,
-  );
 
   function activityLabel(e: AuditEvent): string {
     const map: Record<string, string> = {
@@ -189,8 +170,7 @@ const attention = $derived<AttentionItem[]>([
 <div class="card">
   <h1>Dashboard</h1>
   <p class="muted">Welcome, {user.display_name}.</p>
-  {#if error}<div class="error">{error}</div>{/if}
-  {#if Object.keys(sectionErrors).length > 0 && !error}
+  {#if Object.keys(sectionErrors).length > 0}
     {#each Object.entries(sectionErrors) as [section, message] (section)}
       <p class="error" role="alert">Couldn't load {section}: {message}</p>
     {/each}
@@ -258,16 +238,18 @@ const attention = $derived<AttentionItem[]>([
             <div class="stat-label">Ready for banking</div>
           </div>
         {/if}
-        <div class="stat">
-          <div class="stat-num">{discrepancies.length}</div>
-          <div class="stat-label">Banking {discrepancies.length === 1 ? "discrepancy" : "discrepancies"}</div>
-        </div>
+        {#if banking || oversight}
+          <div class="stat">
+            <div class="stat-num">{discrepancies.length}</div>
+            <div class="stat-label">Banking {discrepancies.length === 1 ? "discrepancy" : "discrepancies"}</div>
+          </div>
+        {/if}
       </div>
       {#if lastBackup}
         <p class="muted">Last backup: {formatInstant(lastBackup.created_at)}
           {#if backupOverdue}<span class="badge error-badge">overdue</span>{/if}
         </p>
-      {:else}
+      {:else if oversight}
         <p class="muted">No backups yet <span class="badge error-badge">overdue</span></p>
       {/if}
     </div>
@@ -321,7 +303,7 @@ const attention = $derived<AttentionItem[]>([
     <div class="card">
       <h2>Banking</h2>
       <p>
-        {readyForBanking.length} offering{readyForBanking.length === 1 ? "" : "s"} ready to deposit.
+        {needBanking} offering{needBanking === 1 ? "" : "s"} ready to deposit.
         {#if discrepancies.length > 0}
           <span class="badge error-badge">{discrepancies.length} discrepancy{discrepancies.length === 1 ? "" : "ies"}</span>
         {/if}
@@ -334,29 +316,30 @@ const attention = $derived<AttentionItem[]>([
     <div class="card">
       <h2>Gift Aid</h2>
       <p>
+        <button class="secondary" onclick={() => onNavigate("donors")}>Manage declarations</button>
         <button class="secondary" onclick={() => onNavigate("reports")}>Open reports & generate claim</button>
       </p>
     </div>
   {/if}
 
-  <div class="card">
-    <h2>Recent activity</h2>
-    {#if audit.length === 0}
-      <p class="muted">No activity yet.</p>
-    {:else}
-      <ul class="plain">
-        {#each audit.slice(0, 8) as e (e.id)}
-          <li>
-            <span class="row space-between">
-              <span>{activityLabel(e)} — {entityLabel(e)}</span>
-              <span class="muted">{formatInstant(e.timestamp)}</span>
-            </span>
-          </li>
-        {/each}
-      </ul>
-      {#if is.admin || user.roles.roles.includes("Trustee")}
+  {#if oversight}
+    <div class="card">
+      <h2>Recent activity</h2>
+      {#if audit.length === 0}
+        <p class="muted">No activity yet.</p>
+      {:else}
+        <ul class="plain">
+          {#each audit.slice(0, 8) as e (e.id)}
+            <li>
+              <span class="row space-between">
+                <span>{activityLabel(e)} — {entityLabel(e)}</span>
+                <span class="muted">{formatInstant(e.timestamp)}</span>
+              </span>
+            </li>
+          {/each}
+        </ul>
         <button class="secondary" onclick={() => onNavigate("audit")}>View full audit log</button>
       {/if}
-    {/if}
-  </div>
+    </div>
+  {/if}
 {/if}

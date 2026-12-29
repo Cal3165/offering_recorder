@@ -198,24 +198,21 @@ export interface ValidationIssue {
 }
 
 export interface GasdsResult {
+  note: string;
   eligible_amount: Money;
   excluded_amount: Money;
-  maximum_allowed: Money;
-  reasons: string[];
   evaluations: DonationEvaluation[];
-  annual_limit: Money;
-  gift_aid_claimed: Money;
 }
 
 export interface DonationEvaluation {
   donation_id: string;
+  date: string;
   amount: Money;
   eligible_amount: Money;
   excluded_amount: Money;
   classification: DonationClassification;
   eligible: boolean;
   exclusion_reason: string | null;
-  tax_treatment: "GiftAid" | "Gasds" | "Neither";
 }
 
 export type TaxTreatment = "GiftAid" | "Gasds" | "Neither";
@@ -386,7 +383,7 @@ export interface GdprReport {
   audit_events: AuditEvent[];
 }
 
-export type CsvRowStatus = "Created" | "Duplicate" | "Error";
+export type CsvRowStatus = "Created" | "Duplicate" | "NeedsReview" | "Error";
 
 export interface CsvImportRow {
   row: number;
@@ -398,6 +395,7 @@ export interface CsvImportRow {
 export interface CsvImportSummary {
   created: number;
   duplicates: number;
+  needs_review: number;
   errors: number;
   rows: CsvImportRow[];
   basis_note: string;
@@ -587,6 +585,7 @@ export interface GasdsClaim {
   id: string;
   tax_year: number;
   method: GasdsClaimMethod;
+  community_building_id: string | null;
   items: GasdsClaimItem[];
   total_amount: Money;
   gift_aid_claimed: Money;
@@ -676,4 +675,10 @@ export interface RetentionReport {
   expiring: RetentionItem[];
   expired: RetentionItem[];
   warnings: string[];
+}
+
+/** Calendar year in which the local UK tax year starts (6 April). */
+export function taxYearFor(date: Date): number {
+  const beforeApril6 = date.getMonth() < 3 || (date.getMonth() === 3 && date.getDate() < 6);
+  return date.getFullYear() - (beforeApril6 ? 1 : 0);
 }

@@ -188,7 +188,7 @@
   <div class="table-scroll">
   <table>
     <caption class="sr-only">Donors</caption>
-    <thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Phone</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+    <thead><tr><th scope="col">Name</th>{#if canManage}<th scope="col">Email</th><th scope="col">Phone</th>{/if}<th scope="col">Status</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
     <tbody>
       {#each donors as d (d.id)}
         <tr>
@@ -196,14 +196,13 @@
             <button class="link-btn" onclick={() => (selected = d)}>{d.first_name} {d.last_name}</button>
             {#if d.preferred_name}<span class="muted"> ({d.preferred_name})</span>{/if}
           </td>
-          <td>{d.email ?? ""}</td>
-          <td>{d.phone ?? ""}</td>
+          {#if canManage}<td>{d.email ?? ""}</td><td>{d.phone ?? ""}</td>{/if}
           <td>{d.is_active ? "Active" : "Inactive"}</td>
           <td>{#if canManage}<button class="secondary" onclick={() => toggleActive(d)}>{d.is_active ? "Deactivate" : "Activate"}</button>{/if}</td>
         </tr>
       {/each}
       {#if donors.length === 0}
-        <tr><td colspan="5" class="muted">No donors found.</td></tr>
+        <tr><td colspan={canManage ? 5 : 3} class="muted">No donors found.</td></tr>
       {/if}
     </tbody>
   </table>

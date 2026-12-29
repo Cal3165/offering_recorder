@@ -1,13 +1,15 @@
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use sqlx::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use crate::crypto;
 use crate::db::MIGRATOR;
 use crate::error::{InfraError, InfraResult};
 use crate::SharedPool;
+use offering_domain::entities::audit_event::AuditEvent;
+use offering_domain::entities::backup::Backup;
+use offering_persistence::AuditRepository;
 
 pub struct BackupManager;
 
@@ -25,6 +27,23 @@ impl SqliteBackupStorage {
 
 #[async_trait::async_trait]
 impl offering_application::ports::BackupStorage for SqliteBackupStorage {
+    async fn available_backups(
+        &self,
+        catalog: Vec<Backup>,
+        include_safety: bool,
+    ) -> offering_application::error::AppResult<Vec<Backup>> {
+        let options = self.pool.get().connect_options();
+        let db = options.get_filename();
+        if !db.is_file() {
+            return Ok(catalog);
+        }
+        let root = db.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        tokio::task::spawn_blocking(move || discover(&root, catalog, include_safety))
+            .await
+            .map_err(|e| log_and_persist(InfraError::Message(e.to_string())))?
+            .map_err(log_and_persist)
+    }
+
     async fn create_backup_file(
         &self,
         backup_dir: &Path,
@@ -52,49 +71,106 @@ impl offering_application::ports::BackupStorage for SqliteBackupStorage {
         backup_path: &Path,
         safety_dir: &Path,
         passphrase: &str,
+        completion: Option<AuditEvent>,
     ) -> offering_application::error::AppResult<()> {
-        // WAL mode (Phase 2.2) keeps recent writes in `<db>-wal`: checkpoint
-        // first so the safety copy captures the full live state and no stale
-        // sidecar survives to replay over the restored file below.
-        // Best-effort: a checkpoint failure must not block the restore itself.
-        if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&self.pool.get())
-            .await
-        {
-            tracing::warn!(error = %e, "pre-restore checkpoint failed; continuing");
-        }
-        // Staging (decrypt), validation and promotion are async: validation
-        // needs a read-only SQL connection and large file copies run on the
-        // blocking pool inside `restore_backup_files` (review O12).
-        BackupManager::restore_backup_files(db_path, backup_path, safety_dir, passphrase)
+        let db = db_path.to_path_buf();
+        let safety = safety_dir.to_path_buf();
+        let staged = prepare_restore(&db, backup_path, passphrase)
             .await
             .map_err(log_and_persist)?;
-
-        // The running application must not serve queries from the now-stale
-        // database handle: swap in a fresh pool pointing at the restored file.
-        let options = SqliteConnectOptions::from_str(db_path.to_str().ok_or_else(|| {
-            offering_application::error::AppError::Validation("db path is not valid UTF-8".into())
-        })?)
-        .map_err(InfraError::Database)
-        .map_err(log_and_persist)?
-        .create_if_missing(true)
-        .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .map_err(InfraError::Database)
-            .map_err(log_and_persist)?;
-
-        // Run migrations on the restored database (B5).
-        MIGRATOR.run(&pool).await.map_err(|e| {
-            tracing::error!(detail = %e, "migration of restored database failed");
-            offering_application::error::AppError::Persistence(e.to_string())
-        })?;
-
-        self.pool.replace_draining(pool).await;
-        Ok(())
+        let shared = self.pool.clone();
+        // Finish the swap and any rollback even if the caller goes away.
+        tokio::spawn(async move {
+            let _restore = shared.restore_lock.lock().await;
+            // Closing first prevents new acquisitions and waits for checked-out
+            // connections. No writes can land on a displaced file.
+            shared.get().close().await;
+            match install(&db, staged, &safety, completion).await {
+                Ok(pool) => {
+                    shared.replace_draining(pool).await;
+                    Ok(())
+                }
+                Err(error) => {
+                    // install restored the original file, or never moved it.
+                    let original = open_existing(&db).await?;
+                    shared.replace_draining(original).await;
+                    Err(error)
+                }
+            }
+        })
+        .await
+        .map_err(|e| log_and_persist(InfraError::Message(e.to_string())))?
+        .map_err(log_and_persist)
     }
+}
+
+/// Resolve a file in one of the two managed directories, never a link or a
+/// path supplied by another installation's restored catalogue.
+/// # Errors
+/// Returns an error for a missing, unmanaged or unsupported file.
+pub fn resolve_restore_path(root: &Path, candidate: &Path) -> InfraResult<PathBuf> {
+    let invalid = || InfraError::Message("Choose a local backup or safety copy".into());
+    if !candidate.symlink_metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let file = candidate.canonicalize()?;
+    let root = root.canonicalize()?;
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    let normal = file.parent() == Some(root.join("backups").as_path())
+        && (name.ends_with(".sqlite") || name.ends_with(".sqlite.enc"));
+    let safety = file.parent() == Some(root.join("pre_restore").as_path())
+        && name.starts_with("pre_restore_")
+        && name.ends_with(".sqlite");
+    if !normal && !safety {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+fn discover(root: &Path, catalog: Vec<Backup>, include_safety: bool) -> InfraResult<Vec<Backup>> {
+    let mut known = std::collections::HashMap::new();
+    for row in catalog {
+        if let Ok(path) = resolve_restore_path(root, Path::new(&row.backup_path)) {
+            known.insert(path, row);
+        }
+    }
+    let mut files = Vec::new();
+    for folder in ["backups", "pre_restore"] {
+        let safety = folder == "pre_restore";
+        if safety && !include_safety {
+            continue;
+        }
+        let directory = root.join(folder);
+        if !directory.try_exists()? || directory.is_symlink() {
+            continue;
+        }
+        for entry in fs::read_dir(&directory)? {
+            let Ok(file) = resolve_restore_path(root, &entry?.path()) else {
+                continue;
+            };
+            let metadata = file.metadata()?;
+            let encrypted = crypto::is_encrypted(&file);
+            let path = file.to_string_lossy().into_owned();
+            // A snapshot cannot contain its own catalogue entry, or any later ones.
+            // Never invent an expiry date for rediscovered files or prune them.
+            let mut row = known.remove(&file).unwrap_or_else(|| {
+                let mut b = Backup::create_manual(path.clone(), encrypted);
+                b.created_at = metadata.modified().unwrap_or(std::time::UNIX_EPOCH).into();
+                b.retained_until = None;
+                b
+            });
+            row.backup_path = path;
+            row.encryption_enabled = encrypted;
+            row.is_automatic = safety;
+            row.mark_completed(metadata.len());
+            files.push(row);
+        }
+    }
+    files.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Ok(files)
 }
 
 /// Map an infrastructure failure to the generic `Persistence` IPC error AFTER
@@ -155,6 +231,7 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.path);
+            let _ = remove_sidecars(&self.path);
         }
     }
 }
@@ -216,84 +293,52 @@ impl BackupManager {
     ///
     /// Returns [`RepoError`] if the database operation fails or stored data is invalid.
     pub async fn validate_backup(path: &Path, passphrase: &str) -> InfraResult<()> {
-        // Decrypt into a private, owner-only temp file that is guaranteed to be
-        // removed on drop (even on panic / early return), so the plaintext DB —
-        // which contains donor PII and Argon2 password hashes — is never left
-        // behind in a shared temp directory.
-        let guard = if crypto::is_encrypted(path) {
-            let p = path.to_path_buf();
-            let pw = passphrase.to_string();
-            let body = tokio::task::spawn_blocking(move || crypto::decrypt_file(&p, &pw))
-                .await
-                .map_err(|e| InfraError::Message(e.to_string()))??;
-            let tmp = TempFileGuard::new(&std::env::temp_dir(), "offrec_validate")?;
-            fs::write(tmp.path(), &body)?;
-            Some(tmp)
-        } else {
-            None
-        };
-        let check_path = guard.as_ref().map_or(path, TempFileGuard::path);
-
-        let result = validate_db_file(check_path).await;
-
-        // Close before the guard removes the file (Windows keeps the file open
-        // while the handle lives, which would block deletion).
-        drop(guard);
-        result
+        let staged = stage_plaintext(&std::env::temp_dir(), path, passphrase).await?;
+        validate_and_migrate(staged.path()).await
     }
 
+    /// Offline restore for an installation without a running store.
     /// # Errors
     ///
-    /// Returns [`RepoError`] if the database operation fails or stored data is invalid.
+    /// Returns an error when validation, promotion, or reopening fails.
     pub async fn restore_backup_files(
         db_path: &Path,
         backup_path: &Path,
         safety_dir: &Path,
         passphrase: &str,
     ) -> InfraResult<()> {
-        if !backup_path.exists() {
-            return Err(InfraError::Message("backup file not found".into()));
-        }
-        // First-run restore (plan Phase 8.2): when no live database exists yet
-        // (fresh install restoring its first backup), create the parent
-        // directory and promote the staged copy directly — there is nothing to
-        // safety-copy. Otherwise the staged copy is validated first and the
-        // live database is preserved on any failure.
-        if !db_path.exists() {
-            if let Some(parent) = db_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-        }
-        let db_dir = db_path
-            .parent()
-            .ok_or_else(|| InfraError::Message("active database has no parent directory".into()))?
-            .to_path_buf();
-
-        // Validate FIRST (Phase 2.3): stage the plaintext to a temp file in
-        // the database directory (same filesystem, so the later rename is
-        // atomic) and fully verify it BEFORE the safety copy or anything else
-        // touches the live database. Any failure here leaves the live DB —
-        // and the safety directory — untouched.
-        let staged = stage_plaintext(&db_dir, backup_path, passphrase).await?;
-        if let Err(e) = validate_db_file(staged.path()).await {
-            tracing::error!(error = %e, "restore aborted: staged backup failed validation");
-            return Err(e);
-        }
-
-        // The staged copy is known-good: take the safety copy, then promote
-        // by copy + fsync + atomic rename. Heavy file I/O runs on the
-        // blocking pool (review O12).
-        let staged_path = staged.path().to_path_buf();
-        let db = db_path.to_path_buf();
-        let safety = safety_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || promote_staged(&staged_path, &db, &safety, &db_dir))
-            .await
-            .map_err(|e| InfraError::Message(e.to_string()))??;
-        // `staged` drops here, removing the plaintext temp file.
+        let staged = prepare_restore(db_path, backup_path, passphrase).await?;
+        install(db_path, staged, safety_dir, None)
+            .await?
+            .close()
+            .await;
         Ok(())
     }
+}
+
+async fn prepare_restore(db: &Path, backup: &Path, passphrase: &str) -> InfraResult<TempFileGuard> {
+    let dir = db
+        .parent()
+        .ok_or_else(|| InfraError::Message("missing database directory".into()))?;
+    fs::create_dir_all(dir)?;
+    let staged = stage_plaintext(dir, backup, passphrase).await?;
+    validate_and_migrate(staged.path()).await?;
+    Ok(staged)
+}
+
+// Run SQLx against the private copy, never the input backup or live file.
+// A rollback journal keeps the migrated database self-contained for rename.
+async fn validate_and_migrate(path: &Path) -> InfraResult<()> {
+    validate_db_file(path).await?;
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .journal_mode(SqliteJournalMode::Delete)
+        .foreign_keys(true);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;
+    let result = crate::db::migrate(&mut conn).await;
+    conn.close().await?;
+    result?;
+    validate_db_file(path).await
 }
 
 /// Open `path` read-only and verify it is a healthy `offering_recorder`
@@ -362,6 +407,7 @@ async fn validate_db_file(path: &Path) -> InfraResult<()> {
         )));
     }
 
+    conn.close().await?;
     Ok(())
 }
 
@@ -387,7 +433,7 @@ async fn stage_plaintext(
         let src = backup_path.to_path_buf();
         let tmp = TempFileGuard::new(staging_dir, ".staged")?;
         let dst = tmp.path().to_path_buf();
-        tokio::task::spawn_blocking(move || fs::copy(&src, &dst))
+        tokio::task::spawn_blocking(move || copy_private(&src, &dst))
             .await
             .map_err(|e| InfraError::Message(e.to_string()))?
             .map_err(|e| InfraError::Message(format!("stage backup: {e}")))?;
@@ -395,60 +441,143 @@ async fn stage_plaintext(
     }
 }
 
-/// Take the live-DB safety copy, then promote the validated staged file by
-/// copy + fsync + atomic rename. Runs on the blocking pool; must only be
-/// called AFTER `validate_db_file` passes.
-fn promote_staged(
-    staged: &Path,
-    db_path: &Path,
-    safety_dir: &Path,
-    db_dir: &Path,
-) -> InfraResult<()> {
-    // No live database (first-run restore): nothing to safety-copy.
-    if db_path.exists() {
-        fs::create_dir_all(safety_dir)?;
-        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
-        // uuid suffix like backup filenames (plan Phase 7.2): two restores in
-        // one second must not overwrite the first safety copy.
-        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
-        let safety_path = safety_dir.join(format!("pre_restore_{timestamp}_{suffix}.sqlite"));
-        fs::copy(db_path, &safety_path)?;
-    }
+fn copy_private(source: &Path, target: &Path) -> std::io::Result<()> {
+    // Opening the pre-created 0600 file preserves its permissions. fs::copy
+    // would propagate the source permissions, including on the safety copy.
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(target)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()
+}
 
-    let restoring = TempFileGuard::new(db_dir, ".restoring")?;
-    fs::copy(staged, restoring.path())?;
-    let file = fs::File::open(restoring.path())?;
-    file.sync_all()?;
-    // Drop the read handle before renaming (Windows blocks rename-while-open).
-    drop(file);
-    // `keep` so the guard does not try to remove the file after we rename it.
-    let final_path = restoring.keep();
-    // NOTE (review O28): on POSIX the rename replaces the live database
-    // file even while displaced pool connections still hold it open (they
-    // keep the old inode; their writes are discarded by the drain in
-    // `SharedPool::replace_draining`). Windows refuses to rename over an
-    // open file, so a restore there can fail if any connection is still
-    // checked out. Supporting Windows requires staging to a temp file and
-    // swapping pools BEFORE the rename — deliberately deferred until
-    // Windows is a supported target.
-    fs::rename(&final_path, db_path)?;
-    if let Ok(dir) = fs::File::open(db_dir) {
-        let _ = dir.sync_all();
+async fn open_existing(db: &Path) -> InfraResult<SqlitePool> {
+    let path = db
+        .to_str()
+        .ok_or_else(|| InfraError::Message("invalid database path".into()))?;
+    crate::db::open_pool(path, false).await
+}
+
+async fn checkpoint(db: &Path) -> InfraResult<()> {
+    let options = SqliteConnectOptions::new().filename(db);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;
+    let (busy, frames, copied): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&mut conn)
+        .await?;
+    if busy != 0 || frames != copied {
+        return Err(InfraError::Message(
+            "The database is busy. Close other copies and retry.".into(),
+        ));
     }
-    // WAL mode: the live database's `-wal`/`-shm` sidecars belong to the
-    // pre-restore content. They must not survive the rename, or the next
-    // open replays them over the restored file (resurrecting post-backup
-    // rows). The restored file itself carries no WAL frames.
-    remove_wal_sidecars(db_path);
+    // Switching out of WAL requires an exclusive lock. Abort if an external
+    // reader still has the old database open. SQLite removes its own sidecars.
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE")
+        .fetch_one(&mut conn)
+        .await?;
+    conn.close().await?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(InfraError::Message(
+            "Cannot safely close the live database".into(),
+        ));
+    }
     Ok(())
 }
 
-/// Delete `<db>-wal` / `<db>-shm` if present; missing files are fine.
-fn remove_wal_sidecars(db_path: &Path) {
-    let name = db_path.to_string_lossy();
-    for suffix in ["-wal", "-shm"] {
-        let _ = fs::remove_file(format!("{name}{suffix}"));
+fn sync_parent(path: &Path) -> InfraResult<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::File::open(dir)?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn safety_copy(db: &Path, dir: &Path) -> InfraResult<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+    let file = dir.join(format!(
+        "pre_restore_{stamp}_{}.sqlite",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let tmp = TempFileGuard::new(dir, ".snapshot")?;
+    copy_private(db, tmp.path())?;
+    fs::rename(tmp.path(), &file)?;
+    sync_parent(&file)?;
+    Ok(file)
+}
+
+async fn install(
+    db: &Path,
+    staged: TempFileGuard,
+    safety: &Path,
+    completion: Option<AuditEvent>,
+) -> InfraResult<SqlitePool> {
+    let original = if db.try_exists()? {
+        checkpoint(db).await?;
+        let live = db.to_path_buf();
+        let dir = safety.to_path_buf();
+        Some(
+            tokio::task::spawn_blocking(move || safety_copy(&live, &dir))
+                .await
+                .map_err(|e| InfraError::Message(e.to_string()))??,
+        )
+    } else {
+        // An offline first-run recovery may have orphaned sidecars.
+        remove_sidecars(db)?;
+        None
+    };
+    fs::File::open(staged.path())?.sync_all()?;
+    fs::rename(staged.path(), db)?;
+    let reopened = async {
+        sync_parent(db)?;
+        let pool = open_existing(db).await?;
+        if let Some(mut event) = completion {
+            event.timestamp = chrono::Utc::now();
+            let audit = crate::SqliteAuditRepository::new(SharedPool::new(pool.clone()));
+            if let Err(error) = audit.create(event).await {
+                pool.close().await;
+                return Err(InfraError::Message(format!("recording restore: {error}")));
+            }
+        }
+        Ok(pool)
+    }
+    .await;
+    if let Err(ref error) = reopened {
+        tracing::error!(%error, "deployment of restored database failed, rolling back");
+        rollback(db, original.as_deref())?;
+    }
+    reopened
+}
+
+fn rollback(db: &Path, original: Option<&Path>) -> InfraResult<()> {
+    if let Some(snapshot) = original {
+        let dir = db
+            .parent()
+            .ok_or_else(|| InfraError::Message("invalid database directory".into()))?;
+        let rollback = TempFileGuard::new(dir, ".rollback")?;
+        copy_private(snapshot, rollback.path())?;
+        remove_sidecars(db)?;
+        fs::rename(rollback.path(), db)?;
+    } else {
+        remove_sidecars(db)?;
+        fs::remove_file(db)?;
+    }
+    sync_parent(db)
+}
+
+fn remove_sidecars(db: &Path) -> InfraResult<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut file = db.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -576,6 +705,7 @@ mod tests {
                 std::path::Path::new(&backup_path),
                 &dir.join("safety"),
                 "",
+                None,
             )
             .await
             .expect("restore backup");
@@ -585,6 +715,118 @@ mod tests {
         assert_eq!(remaining.len(), 1);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn marker(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT value FROM marker")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn backup_before_marker(store: &SqliteStore, dir: &Path) -> PathBuf {
+        let pool = store.pool.get();
+        let (backup, _) = BackupManager::create_backup(&pool, dir, "").await.unwrap();
+        sqlx::query("CREATE TABLE marker AS SELECT 42 AS value")
+            .execute(&pool)
+            .await
+            .unwrap();
+        backup.into()
+    }
+
+    #[tokio::test]
+    async fn failed_reopen_restores_the_original_and_keeps_a_safety_copy() {
+        let dir = temp_dir("restore_reopen");
+        let db = dir.join("app.sqlite");
+        let safety = dir.join("pre_restore");
+        let store = SqliteStore::open(db.to_str().unwrap()).await.unwrap();
+        let backup = backup_before_marker(&store, &dir).await;
+        let staged = prepare_restore(&db, &backup, "").await.unwrap();
+        store.pool.get().close().await;
+        // Force an open failure after staging and successful validation.
+        fs::write(staged.path(), b"damaged after validation").unwrap();
+        assert!(install(&db, staged, &safety, None).await.is_err());
+        let snapshot = fs::read_dir(&safety)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for path in [db, snapshot] {
+            let reopened = open_existing(&path).await.unwrap();
+            assert_eq!(marker(&reopened).await, 42);
+            reopened.close().await;
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_completion_event_rolls_back_before_publishing_the_new_pool() {
+        let dir = temp_dir("restore_audit");
+        let db = dir.join("app.sqlite");
+        let store = SqliteStore::open(db.to_str().unwrap()).await.unwrap();
+        let storage = SqliteBackupStorage::new(store.pool.clone());
+        let event = AuditEvent::create(
+            uuid::Uuid::new_v4(),
+            offering_domain::entities::audit_event::AuditAction::Restore,
+            "Backup",
+            None,
+            None,
+            None,
+            None,
+        );
+        // Seed the same primary key in the snapshot to force the final insert to fail.
+        store.audit.create(event.clone()).await.unwrap();
+        let backup = backup_before_marker(&store, &dir).await;
+        let safety = dir.join("pre_restore");
+        assert!(storage
+            .restore_backup_file(&db, &backup, &safety, "", Some(event))
+            .await
+            .is_err());
+        assert!(safety.is_dir());
+        assert_eq!(marker(&store.pool.get()).await, 42);
+        store.pool.get().close().await;
+        let reopened = open_existing(&db).await.unwrap();
+        assert_eq!(marker(&reopened).await, 42);
+        reopened.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_wal_reader_blocks_restore_without_losing_newer_writes() {
+        let dir = temp_dir("restore_busy");
+        let db = dir.join("app.sqlite");
+        let store = SqliteStore::open(db.to_str().unwrap()).await.unwrap();
+        let storage = SqliteBackupStorage::new(store.pool.clone());
+        let backup = backup_before_marker(&store, &dir).await;
+        let external = open_existing(&db).await.unwrap();
+        let mut reader = external.begin().await.unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT value FROM marker")
+            .fetch_one(&mut *reader)
+            .await
+            .unwrap();
+        assert_eq!(before, 42);
+        sqlx::query("UPDATE marker SET value = 43")
+            .execute(&store.pool.get())
+            .await
+            .unwrap();
+        let safety = dir.join("pre_restore");
+        let error = storage
+            .restore_backup_file(&db, &backup, &safety, "", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, offering_application::error::AppError::Persistence(detail) if detail.contains("busy"))
+        );
+        assert!(!safety.exists());
+        assert_eq!(marker(&store.pool.get()).await, 43);
+        reader.rollback().await.unwrap();
+        external.close().await;
+        store.pool.get().close().await;
+        let reopened = open_existing(&db).await.unwrap();
+        assert_eq!(marker(&reopened).await, 43);
+        reopened.close().await;
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -665,7 +907,7 @@ mod tests {
 
         let safety = dir.join("safety");
         let result = storage
-            .restore_backup_file(&db_path, &bad_path, &safety, "")
+            .restore_backup_file(&db_path, &bad_path, &safety, "", None)
             .await;
         assert!(result.is_err(), "corrupt backup must not restore");
 
@@ -712,6 +954,7 @@ mod tests {
                 std::path::Path::new(&backup_path),
                 &dir.join("safety"),
                 "wrong passphrase",
+                None,
             )
             .await;
         assert!(result.is_err(), "wrong passphrase must not restore");

@@ -4,11 +4,11 @@ use sqlx::sqlite::SqlitePool;
 
 /// A swappable pool handle shared between the store and the backup storage.
 ///
-/// The backup storage holds a clone of this handle so it stays in sync when
-/// `SqliteStore::reload` replaces the pool after a restore.
+/// All repositories use the new pool immediately after a successful restore.
 #[derive(Clone, Debug)]
 pub struct SharedPool {
     inner: Arc<RwLock<SqlitePool>>,
+    pub(crate) restore_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SharedPool {
@@ -16,6 +16,7 @@ impl SharedPool {
     pub fn new(pool: SqlitePool) -> Self {
         SharedPool {
             inner: Arc::new(RwLock::new(pool)),
+            restore_lock: Arc::default(),
         }
     }
 
@@ -33,12 +34,8 @@ impl SharedPool {
 
     /// Install a new pool, draining the displaced one.
     ///
-    /// Connections already checked out keep pointing at the old database
-    /// file: on Linux they would read stale data and their writes would land
-    /// in the unlinked inode (silently lost). Closing the old pool after the
-    /// swap drains in-flight connections so queries either complete on the
-    /// old file before it is replaced or run against the restored one
-    /// (review R10).
+    /// Restore closes the live pool before replacing the file. Closing an
+    /// already-drained pool here is safe.
     ///
     /// # Panics
     ///

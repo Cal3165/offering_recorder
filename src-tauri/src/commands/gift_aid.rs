@@ -13,7 +13,7 @@ use offering_domain::entities::gift_aid::{DeclarationMethod, DeclarationType, Gi
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_gift_aid_declaration(
     state: State<'_, AppState>,
@@ -28,7 +28,7 @@ pub async fn create_gift_aid_declaration(
     declaration_text_version: Option<String>,
     single_donation_id: Option<String>,
 ) -> Result<GiftAidDeclaration, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     let single_donation_id = single_donation_id.map(|s| parse_uuid(&s)).transpose()?;
     let details = NewDeclarationDetails {
@@ -53,14 +53,14 @@ pub async fn create_gift_aid_declaration(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn end_declaration(
     state: State<'_, AppState>,
     declaration_id: String,
     at: DateTime<Utc>,
     reason: Option<String>,
 ) -> Result<GiftAidDeclaration, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     if let Some(reason) = &reason {
         check_char_len(reason, MAX_REASON_CHARS, "reason").map_err(AppErrorDto::from)?;
     }
@@ -76,14 +76,14 @@ pub async fn end_declaration(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn revoke_declaration(
     state: State<'_, AppState>,
     declaration_id: String,
     at: DateTime<Utc>,
     reason: Option<String>,
 ) -> Result<GiftAidDeclaration, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     if let Some(reason) = &reason {
         check_char_len(reason, MAX_REASON_CHARS, "reason").map_err(AppErrorDto::from)?;
     }
@@ -99,12 +99,12 @@ pub async fn revoke_declaration(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_declarations(
     state: State<'_, AppState>,
     donor_id: String,
 ) -> Result<Vec<GiftAidDeclaration>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -117,12 +117,12 @@ pub async fn list_declarations(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_donations_by_donor(
     state: State<'_, AppState>,
     donor_id: String,
 ) -> Result<Vec<offering_domain::entities::Donation>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -135,12 +135,12 @@ pub async fn list_donations_by_donor(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn donor_eligibility_summary(
     state: State<'_, AppState>,
     donor_id: String,
 ) -> Result<DonorEligibilitySummary, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -153,14 +153,14 @@ pub async fn donor_eligibility_summary(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_declaration_amendment(
     state: State<'_, AppState>,
     declaration_id: String,
     reason: String,
     change: DeclarationChange,
 ) -> Result<DeclarationAmendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     check_char_len(&reason, MAX_REASON_CHARS, "reason").map_err(AppErrorDto::from)?;
     let id = parse_uuid(&declaration_id)?;
     state
@@ -174,13 +174,13 @@ pub async fn create_declaration_amendment(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sign_declaration_amendment_counter(
     state: State<'_, AppState>,
     amendment_id: String,
     guest_name: Option<String>,
 ) -> Result<DeclarationAmendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -193,13 +193,13 @@ pub async fn sign_declaration_amendment_counter(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sign_declaration_amendment_checker(
     state: State<'_, AppState>,
     amendment_id: String,
     guest_name: Option<String>,
 ) -> Result<DeclarationAmendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -212,12 +212,12 @@ pub async fn sign_declaration_amendment_checker(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn approve_declaration_amendment(
     state: State<'_, AppState>,
     amendment_id: String,
 ) -> Result<DeclarationAmendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -230,12 +230,12 @@ pub async fn approve_declaration_amendment(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn withdraw_declaration_amendment_signature(
     state: State<'_, AppState>,
     amendment_id: String,
 ) -> Result<DeclarationAmendment, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -248,12 +248,12 @@ pub async fn withdraw_declaration_amendment_signature(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn delete_declaration_amendment(
     state: State<'_, AppState>,
     amendment_id: String,
 ) -> Result<(), AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&amendment_id)?;
     state
         .services
@@ -266,12 +266,12 @@ pub async fn delete_declaration_amendment(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_declaration_amendments(
     state: State<'_, AppState>,
     donor_id: String,
 ) -> Result<Vec<DeclarationAmendment>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -284,12 +284,12 @@ pub async fn list_declaration_amendments(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn declaration_used_in_report(
     state: State<'_, AppState>,
     declaration_id: String,
 ) -> Result<bool, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&declaration_id)?;
     let declaration = state
         .services

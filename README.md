@@ -146,14 +146,21 @@ That writes `.ppm` files; convert them with ImageMagick
 
 No `DATABASE_URL` needed at runtime: migrations are embedded
 (`crates/infrastructure/src/db.rs` → `sqlx::migrate!("../../migrations")`).
+Keep published migration files byte-for-byte unchanged and add corrections in
+new migrations. Startup and restore accept both known versions of migrations
+12–14, before and after the recovery comments were added. Other unexpected
+checksums stop the upgrade.
 
 ### Quick start
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run check      # svelte-check (must be 0 errors / 0 warnings)
+bun run test       # Svelte interactions, including keyboard input and draft saves
+bun tests/capture-ipc.mjs | diff -u src-tauri/tests/wire.json -
 bun run build      # frontend build (Tauri beforeBuildCommand also uses this)
-cargo test --workspace
+cargo test --locked --workspace
+TZ=Europe/London cargo test --locked -p offering-application --test report_corrections
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -295,6 +302,11 @@ Guards: last active admin cannot be deactivated (`crates/application/src/auth.rs
 
 Deliberate scopes (see `crates/application/src/permissions.rs`):
 - Counter manages donors (on-the-spot creation during offering entry needs it).
+- Checker can look up meetings for checking and signing. Estimated attendance
+  and building links are hidden from a Checker acting alone.
+- GiftAid can look up names, addresses and taxpayer status for declarations.
+  Editing a donor's taxpayer status requires donor management permission.
+  Full subject-access exports require both donor management and claim reporting.
 - Trustee manages donors (donor-roll maintenance for examination); backup but
   never restore; read-only on claims (no Claims tab).
 - Bookkeeper is report-only; banking writes belong to Banker (grant both roles
@@ -311,22 +323,32 @@ Enforce the two-person rule at the count table; do not rely on software alone.
 
 ## Backups
 
-Manual creation only (encrypted AES-256-GCM + Argon2id recommended; empty
-passphrase means an UNENCRYPTED backup and requires explicit confirmation).
-There is no automatic scheduler by design for this single-desktop app: the
-Dashboard shows a 7-day overdue badge — treat it as a rota duty. Keep 2–3
-recent backups; restore validates first, keeps a timestamped safety copy,
-and swaps atomically. Operational log: `offering_recorder.log` next to the
-database (daily rotation); the UI shows generic messages for infrastructure
-failures, details go to the log.
+Create backups manually and keep two or three recent copies. A blank or
+whitespace-only passphrase creates an **unencrypted** file and requires
+confirmation. The dashboard flags overdue backups after seven days.
+
+For recovery, copy a `.sqlite` or `.sqlite.enc` backup into the `backups`
+folder next to the database. Open Backups as an administrator. The picker
+also finds files newer than the restored catalogue and lists **unencrypted**
+safety snapshots from `pre_restore`. Protect this folder like the live
+database. Pruning skips safety copies and files with no known expiry.
+
+Restore validates and migrates a private copy, drains application work and
+checks the live database checkpoint before taking a safety copy. Close other
+instances before restoring. A failed reopen or completion audit rolls back
+the replacement. After success, sign in with an account from the restored
+database. Details of infrastructure failures go to the daily operational log
+next to the database.
 
 ## GDPR / retention notes
 
 - Lawful basis (Article 6) is recorded per donor plus the privacy-notice
   version; "Not recorded" (pre-existing rows, or review-needed imports) is
   surfaced in the UI for completion. Basis changes are audited (DonorChanged).
-- Subject-access export bundles donor, donations, declarations, declaration
-  amendments, offering amendments, and the full audit trail for all of those.
+- Subject-access exports include the donor's gift history, including gifts
+  added or removed by amendment, declarations, and related corrections.
+  Shared offering amendments are filtered to the subject. The export retains
+  audit event metadata and omits snapshots and reasons that can identify others.
 - Audit events store PII snapshots indefinitely with the business records;
   retention is 7 years minimum, report-only — nothing auto-deletes. Review
   before any disposal; do not delete rows under HMRC enquiry/dispute.
@@ -338,6 +360,9 @@ failures, details go to the log.
   donor's donations or declarations sits inside the 7-year HMRC window.
 - CSV imports take one explicit lawful basis per batch (or "Not recorded",
   the default) and flag imported rows for per-donor review.
+  Exact profile matches are skipped. For a shared full name or email with
+  different details, check the flagged row before confirming it as a
+  distinct donor. A shared first name or surname alone does not block import.
 
 ## Release profile
 
@@ -352,14 +377,62 @@ surface it, do not blind-retry.
 
 - Money is integer pence everywhere; checked arithmetic (`Money::sum`), no floats.
 - UK tax year starts 6 April (`crates/domain/src/tax_year.rs`).
-- Gift Aid eligibility is evaluated per donation date against the declaration window
-  valid on that date — never current status.
-- GASDS: £30/donation limit (£20 pre-Apr-2019), £50 notes excluded, 10× Gift Aid
-  matching + £8,000 annual ceiling (£5,000 pre-Apr-2016), banked cash only.
+- Gift Aid schedules and GASDS matching require the donor's current UK taxpayer
+  status and a complete declaration covering the local collection day. Ending
+  a declaration preserves coverage through its recorded end day. The schedule
+  uses the name and address from the qualifying declaration.
+- Donation reports use collection dates and replay approved amendments in
+  approval order. Reports can preview drafts. GASDS claims require locked
+  offerings with no blocking validation issues.
+- GASDS excludes gifts over £30 (£20 before 6 April 2019) and £50 notes.
+  For pooled loose cash the app checks each denomination. See
+  [GASDS claims](#gasds-claims) for banking and allocation rules.
 - Offerings: Draft → CounterSigned → CheckerSigned → Locked; locked data changes only
   via approved amendments (append-only, original preserved, reconstruction supported).
+- Banking requires reconciled counts on the amended offering. A new approval
+  during deposit creation requires a fresh review. Upgrades protect legacy
+  deposits with nonzero actuals or a surviving audit event recording actuals.
+  An older all-zero row without such evidence remains pending.
 - Retention: 7 years minimum, report-only — nothing auto-deletes.
 - Backups: AES-256-GCM + Argon2id; empty passphrase means UNENCRYPTED (explicit confirm).
+
+### GASDS claims
+
+**Choose the tax year and claim method.** Leave the building blank for
+nationwide claims. For community buildings, select the same building when
+checking readiness and creating the draft. Prepare a separate claim for each
+building. The app requires an address, a local authority and qualifying
+collections on at least six distinct dates in the year, with recorded
+attendance of at least 10 at each collection.
+
+**Check the deposit.** Cash needs a deposit. Until actuals are recorded, the
+app uses the cash amount recorded for each offering on the deposit. Recording
+£0 cash excludes all its cash. A shortfall on a single cash offering reduces
+its eligible cash, starting with the latest gifts. If several offerings
+contributed cash, a shortfall puts all their cash on hold until reconciled.
+An overage does not increase eligibility. Eligible card gifts count as banked.
+
+**Use Claims readiness for the remaining allowance.** The assessment on
+an individual offering is a preview. All claims share one matching limit
+of 10 times the year's qualifying Gift Aid gifts. The app applies the annual
+ceiling of £8,000 (£5,000 before 6 April 2016) separately to nationwide
+claims and to each building. Creating a draft reserves the allocated pence
+against each gift and both limits. A later claim can use an unallocated part
+of a gift if there is allowance left. Approved claims keep their allocations.
+
+**Review the evidence again if a claim stops.** Preparation, submission for
+review and approval each recheck the original gift IDs, dates and amounts,
+banking, building eligibility, deadline and remaining allowances against
+current records and approved amendments. A concurrent change can prevent
+saving. Refresh and check the figures. To release a stale draft, prepared
+claim or claim in review, reject it with a reason before drafting again.
+
+**After upgrading**, reject and recreate pending community claims that lack
+a building and pending claims whose item totals exceed the claimed amount.
+Pending and approved community claims without a recorded building count
+against every building's ceiling for that year. Older capped claims that
+listed whole gifts reserve those gifts in full because the allocation per
+gift is unknown. Approved claims remain final.
 
 ## Docs
 

@@ -594,11 +594,13 @@ impl<'a> GiftAidService<'a> {
             ));
         }
         let old = crate::audit::state_json(&amendment);
-        self.declaration_amendments.delete(amendment_id).await?;
+        self.declaration_amendments
+            .delete(amendment_id, amendment.updated_at)
+            .await?;
         self.audit
             .record(
                 actor,
-                AuditAction::DeclarationAmendmentCreated,
+                AuditAction::DeclarationAmendmentDeleted,
                 "DeclarationAmendment",
                 Some(amendment_id),
                 old,
@@ -707,7 +709,7 @@ impl<'a> GiftAidService<'a> {
         actor: &User,
         donor_id: Uuid,
     ) -> AppResult<DonorEligibilitySummary> {
-        if !can_manage_donors(actor) {
+        if !(can_manage_donors(actor) || can_manage_gift_aid(actor)) {
             return Err(unauthorized("view donor details"));
         }
         let declarations = self.gift_aid.list_by_donor(donor_id, None, None).await?;

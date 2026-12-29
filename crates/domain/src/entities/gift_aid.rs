@@ -1,6 +1,6 @@
 use crate::address::Address;
 use crate::errors::{DomainError, DomainResult};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -253,28 +253,27 @@ impl GiftAidDeclaration {
     /// (HMRC rules); `revoke`/`end` stamp `effective_until`, so the window
     /// check below is authoritative for every status.
     ///
-    /// Comparison is by CALENDAR DAY (plan Phase 4.6): donations carry a date
-    /// without a time, and the SQL schedule compares `date(...)` values, so a
-    /// declaration starting mid-day covers that day's donations on both paths.
+    /// Compare actual instants by the operator's local calendar day.
     #[must_use]
     pub fn covers_date(&self, date: DateTime<Utc>) -> bool {
-        let day = date.date_naive();
-        if day < self.effective_from.date_naive() {
-            return false;
-        }
-        match self.effective_until {
-            None => true,
-            Some(until) => day <= until.date_naive(),
-        }
+        self.covers_collection_day(date.with_timezone(&Local).date_naive())
+    }
+
+    fn covers_collection_day(&self, day: NaiveDate) -> bool {
+        self.effective_from.with_timezone(&Local).date_naive() <= day
+            && self
+                .effective_until
+                .is_none_or(|until| day <= until.with_timezone(&Local).date_naive())
     }
 
     /// Whether this declaration covers a specific identified gift (plan Phase
     /// 4.3). `MultipleDonations` declarations cover any gift in the window; a
     /// Single declaration covers ONLY its linked gift. Prefer this over
-    /// `covers_date` wherever the donation id is known.
+    /// `covers_date` wherever the donation id is known. The date component
+    /// represents the recorded collection day, not a timestamp to shift.
     #[must_use]
     pub fn covers_donation(&self, date: DateTime<Utc>, donation_id: Uuid) -> bool {
-        if !self.covers_date(date) {
+        if !self.covers_collection_day(date.date_naive()) {
             return false;
         }
         match (self.declaration_type, self.single_donation_id) {
@@ -579,8 +578,13 @@ mod tests {
         .unwrap();
         assert!(single.is_complete_for_claim());
         // Covers only the linked gift, not other gifts in the window.
-        assert!(single.covers_donation(base_time(), gift));
-        assert!(!single.covers_donation(base_time(), Uuid::new_v4()));
+        let day = base_time()
+            .with_timezone(&Local)
+            .date_naive()
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc();
+        assert!(single.covers_donation(day, gift));
+        assert!(!single.covers_donation(day, Uuid::new_v4()));
 
         // A Multiple declaration must not carry a linked gift.
         assert!(GiftAidDeclaration::create_full(
@@ -601,18 +605,23 @@ mod tests {
 
     #[test]
     fn coverage_is_calendar_day_not_timestamp() {
-        // Plan Phase 4.6: the SQL schedule compares date() values, so a
-        // declaration starting mid-day must cover that day's donations
-        // (recorded at midnight) on the domain path too.
-        let noon = DateTime::from_timestamp(1_700_049_600, 0).unwrap(); // 2023-11-15 12:00 UTC
-        let midnight = DateTime::from_timestamp(1_700_006_400, 0).unwrap(); // 2023-11-15 00:00 UTC
-        assert_eq!(noon.date_naive(), midnight.date_naive());
+        // The recorded collection day is independent of the machine's UTC
+        // offset. Only the declaration instants need conversion to local time.
+        let day = NaiveDate::from_ymd_opt(2023, 11, 15).unwrap();
+        let noon = day
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap()
+            .with_timezone(&Utc);
+        let midnight = day.and_time(chrono::NaiveTime::MIN).and_utc();
+        let gift = Uuid::new_v4();
         let mut d = GiftAidDeclaration::create(Uuid::new_v4(), noon, Uuid::new_v4()).unwrap();
-        assert!(d.covers_date(midnight));
+        assert!(d.covers_donation(midnight, gift));
         let next_midnight = midnight + chrono::Duration::days(1);
         d.end(noon + chrono::Duration::hours(1)).unwrap();
-        assert!(d.covers_date(midnight));
-        assert!(!d.covers_date(next_midnight));
+        assert!(d.covers_donation(midnight, gift));
+        assert!(!d.covers_donation(next_midnight, gift));
     }
 
     #[test]

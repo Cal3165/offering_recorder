@@ -118,7 +118,6 @@ impl Backend {
             &store.meetings,
             &store.gift_aid,
             &store.amendments,
-            &store.gasds_claims,
             &store.audit,
         );
         if let Action::SignIn {
@@ -454,6 +453,13 @@ async fn workspace_request(
         &PasswordHasherService,
         &backup,
     );
+    // Even a failed reconfiguration must retire the previous subject's file.
+    match &request {
+        Request::Export(_) => {}
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        Request::ExportDocument => {}
+        _ => view.workspace_document = None,
+    }
     match request {
         Request::Configure {
             section,
@@ -468,7 +474,6 @@ async fn workspace_request(
                     view.imported_csv = None;
                 }
                 view.workspace_form = None;
-                view.workspace_document = None;
             }
             let form = workspace::configure(&services, actor, section, operation, fields, &changed)
                 .await?;
@@ -519,7 +524,6 @@ async fn workspace_request(
             operation,
             mut fields,
         } => {
-            view.workspace_document = None;
             let op_id = workspace::catalog::operation(section, operation).map(|op| op.id);
             let outcome = workspace::execute(
                 &services,

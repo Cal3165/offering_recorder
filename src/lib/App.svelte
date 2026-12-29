@@ -24,6 +24,8 @@
   // discard in-progress form state.
   let dashKey = $state(0);
   let checkKey = $state(0);
+  let entry = $state<ReturnType<typeof OfferingEntry>>();
+  let meetingSearchKey = $state(0);
   let focusOfferingId = $state<string | null>(null);
   let focusMeetingId = $state<string | null>(null);
   let focusDonorId = $state<string | null>(null);
@@ -58,6 +60,10 @@
     }
     const seq = ++meetingsSeq;
     searchError = "";
+    if (!hasAny(["Admin", "Counter", "Checker"])) {
+      searchMeetings = [];
+      return;
+    }
     (async () => {
       try {
         const meetings = await listMeetings();
@@ -110,14 +116,14 @@
     return user !== null && user.roles.roles.some((r) => roles.includes(r));
   }
 
-  const canViewDonors = $derived(hasAny(["Admin", "Counter", "Trustee"]));
+  const canViewDonors = $derived(hasAny(["Admin", "Counter", "Trustee", "GiftAid"]));
 
   const tabs = $derived([
     { id: "home", label: "Dashboard", show: user !== null },
     { id: "offerings", label: "Offerings", show: user !== null && hasAny(["Admin", "Counter", "Checker"]) },
     { id: "checking", label: "Checking", show: user !== null && hasAny(["Checker", "Admin"]) },
     { id: "meetings", label: "Meetings", show: user !== null && hasAny(["Admin", "Counter"]) },
-    { id: "donors", label: "Donors", show: user !== null && hasAny(["Admin", "Counter", "Trustee"]) },
+    { id: "donors", label: "Donors", show: canViewDonors },
     { id: "migration", label: "Migration", show: user !== null && hasAny(["Admin"]) },
     { id: "banking", label: "Banking", show: user !== null && hasAny(["Admin", "Banker"]) },
     { id: "reports", label: "Reports", show: user !== null && hasAny(["Admin", "GiftAid", "Bookkeeper", "Trustee"]) },
@@ -128,7 +134,15 @@
     { id: "backups", label: "Backups", show: user !== null && hasAny(["Admin", "Trustee"]) },
   ].filter((t) => t.show));
 
-  function switchView(id: string, offeringId?: string) {
+  async function signOut() {
+    if (entry && !await entry.flushPending()) return;
+    logout().finally(clearDonorUsage);
+    user = null;
+    view = "home";
+  }
+
+  async function switchView(id: string, offeringId?: string) {
+    if (entry && !await entry.flushPending()) return;
     focusOfferingId = offeringId ?? null;
     focusMeetingId = null;
     focusDonorId = null;
@@ -146,18 +160,22 @@
   );
   const searchHasResults = $derived(searchMeetingResults.length > 0 || searchDonorResults.length > 0);
 
-  function goToMeeting(m: Meeting) {
+  async function goToMeeting(m: Meeting) {
     // Role-guard (plan Phase 7.7): search results are visible to anyone
     // signed in, but jumping into a view the role cannot open must be a
     // no-op rather than a blank screen.
     if (!hasAny(["Admin", "Counter", "Checker"])) return;
+    if (entry && !await entry.flushPending()) return;
+    focusOfferingId = null;
     focusMeetingId = m.id;
+    meetingSearchKey++;
     view = "offerings";
     searchQuery = "";
     searchOpen = false;
   }
-  function goToDonor(d: Donor) {
+  async function goToDonor(d: Donor) {
     if (!canViewDonors) return;
+    if (entry && !await entry.flushPending()) return;
     focusDonorId = d.id;
     view = "donors";
     searchQuery = "";
@@ -207,7 +225,7 @@
         </div>
       {/if}
     </div>
-    <button class="secondary" onclick={() => { logout().finally(clearDonorUsage); user = null; view = "offerings"; }}>
+    <button class="secondary" onclick={signOut}>
       Sign out
     </button>
   </div>
@@ -222,7 +240,9 @@
         <Dashboard user={user} onNavigate={switchView} />
       {/key}
     {:else if view === 'offerings'}
-      <OfferingEntry user={user} focusId={focusOfferingId} focusMeetingId={focusMeetingId} />
+      {#key meetingSearchKey}
+        <OfferingEntry bind:this={entry} user={user} focusId={focusOfferingId} focusMeetingId={focusMeetingId} />
+      {/key}
     {:else if view === 'checking'}
       {#key checkKey}
         <Checking onNavigate={switchView} />
@@ -246,7 +266,7 @@
     {:else if view === 'users'}
       <Users user={user} />
     {:else if view === 'backups'}
-      <Backups onRestored={() => { clearDonorUsage(); user = null; view = "offerings"; }} />
+      <Backups onRestored={() => { clearDonorUsage(); user = null; view = "home"; }} />
     {/if}
   </main>
 {/if}

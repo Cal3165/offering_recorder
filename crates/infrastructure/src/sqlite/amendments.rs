@@ -106,7 +106,7 @@ impl AmendmentRepository for SqliteAmendmentRepository {
     ) -> RepoResult<Vec<Amendment>> {
         let approved = to_json(&AmendmentStatus::Approved)?;
         let rows = sqlx::query(
-            "SELECT * FROM amendments WHERE offering_id = ? AND status = ? ORDER BY created_at, rowid",
+            "SELECT * FROM amendments WHERE offering_id = ? AND status = ? ORDER BY approval_seq",
         )
         .bind(offering_id)
         .bind(approved)
@@ -120,14 +120,24 @@ impl AmendmentRepository for SqliteAmendmentRepository {
         &self,
         amendment: Amendment,
         expected_updated_at: chrono::DateTime<chrono::Utc>,
+        expected_approvals: Option<i64>,
     ) -> RepoResult<Amendment> {
+        if (amendment.status() == AmendmentStatus::Approved) != expected_approvals.is_some() {
+            return Err(RepoError::InvalidData(
+                "Approval requires the reviewed offering revision".into(),
+            ));
+        }
         let changes = to_json(&amendment.changes().to_vec())?;
         let counter = amendment.counter_signature().map(to_json).transpose()?;
         let checker = amendment.checker_signature().map(to_json).transpose()?;
         // Conditional on the loaded timestamp so a concurrent transition is
         // rejected instead of overwritten (review O27).
         let result = sqlx::query(
-            "UPDATE amendments SET reason = ?, changes = ?, counter_signature = ?, checker_signature = ?, status = ?, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+            "UPDATE amendments SET reason = ?, changes = ?, counter_signature = ?, checker_signature = ?, status = ?, approved_by = ?, approved_at = ?, updated_at = ?,
+                    approval_seq = ? + 1
+             WHERE id = ? AND updated_at = ? AND approval_seq IS NULL
+               AND (? IS NULL OR ? = (SELECT COUNT(*) FROM amendments a
+                    WHERE a.offering_id = amendments.offering_id AND a.approval_seq IS NOT NULL))",
         )
         .bind(amendment.reason())
         .bind(changes)
@@ -137,8 +147,11 @@ impl AmendmentRepository for SqliteAmendmentRepository {
         .bind(amendment.approved_by())
         .bind(amendment.approved_at())
         .bind(amendment.updated_at())
+        .bind(expected_approvals)
         .bind(amendment.id())
         .bind(expected_updated_at)
+        .bind(expected_approvals)
+        .bind(expected_approvals)
         .execute(&self.pool.get())
         .await
         .map_err(map_db_err)?;
@@ -163,18 +176,25 @@ impl AmendmentRepository for SqliteAmendmentRepository {
         Ok(amendment)
     }
 
-    async fn delete(&self, id: Uuid) -> RepoResult<()> {
-        // Phase 4.4: deleting an amendment that is not there is NotFound.
-        // Policy (no CASCADE migration): approved amendments are financial
-        // evidence and are rejected at the application layer with Conflict;
-        // drafts may be deleted by their recorders. Offering deletes never
-        // cascade into this table (see `SqliteOfferingRepository::delete`).
-        let result = sqlx::query("DELETE FROM amendments WHERE id = ?")
+    async fn delete(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<()> {
+        // A concurrent approval, reconciliation or edit invalidates the deletion.
+        let mut conn = self.pool.get().acquire().await.map_err(map_db_err)?;
+        let result = sqlx::query("DELETE FROM amendments WHERE id = ? AND updated_at = ? AND status IN ('\"Draft\"','\"CounterSigned\"','\"CheckerSigned\"')")
             .bind(id)
-            .execute(&self.pool.get())
+            .bind(expected_updated_at)
+            .execute(&mut *conn)
             .await
             .map_err(map_db_err)?;
-        if result.rows_affected() == 0 {
+        if result.rows_affected() != 1 {
+            if super::row_exists(&mut conn, "SELECT 1 FROM amendments WHERE id = ?", id).await? {
+                return Err(RepoError::Conflict(
+                    "Record changed or is protected. Reload before deleting.".into(),
+                ));
+            }
             return Err(RepoError::NotFound);
         }
         Ok(())
@@ -232,7 +252,7 @@ mod tests {
         // Phase 4.4: deleting what is not there is NotFound, not a silent
         // no-op.
         let (repo, _, _) = setup().await;
-        let err = repo.delete(Uuid::new_v4()).await.unwrap_err();
+        let err = repo.delete(Uuid::new_v4(), Utc::now()).await.unwrap_err();
         assert!(
             matches!(err, RepoError::NotFound),
             "expected NotFound, got {err:?}"
@@ -251,7 +271,7 @@ mod tests {
             user,
         )
         .unwrap();
-        let err = repo.update(ghost, Utc::now()).await.unwrap_err();
+        let err = repo.update(ghost, Utc::now(), None).await.unwrap_err();
         assert!(
             matches!(err, RepoError::NotFound),
             "expected NotFound, got {err:?}"

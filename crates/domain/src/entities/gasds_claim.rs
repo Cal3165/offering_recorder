@@ -101,6 +101,9 @@ pub struct GasdsClaim {
     pub id: Uuid,
     pub tax_year: TaxYear,
     pub method: GasdsClaimMethod,
+    /// Fixed at draft time. Older community claims lack this attribution.
+    #[serde(default)]
+    pub community_building_id: Option<Uuid>,
     pub items: Vec<GasdsClaimItem>,
     pub total_amount: Money,
     pub gift_aid_claimed: Money,
@@ -187,10 +190,10 @@ impl GasdsClaim {
         // mixed-year items would misstate the statutory claim.
         for item in &items {
             let item_year = crate::tax_year::TaxYear::from_date(item.donation_date.date_naive());
-            if item_year != tax_year {
+            if item_year != tax_year || item.tax_year != tax_year {
                 return Err(DomainError::Validation(format!(
-                    "donation {} is in tax year {}, not the claim year {}",
-                    item.donation_id, item_year, tax_year
+                    "donation {} is recorded for {} with a collection date in {}, not the claim year {}",
+                    item.donation_id, item.tax_year, item_year, tax_year
                 )));
             }
         }
@@ -203,6 +206,7 @@ impl GasdsClaim {
             id: Uuid::new_v4(),
             tax_year,
             method,
+            community_building_id: None,
             items,
             total_amount: total,
             gift_aid_claimed,
@@ -282,12 +286,13 @@ impl GasdsClaim {
         Ok(())
     }
 
-    /// Reject a claim that is in review. A reason is required.
+    /// Release an outstanding reservation, including a draft whose evidence
+    /// has changed and which can no longer advance to review.
     /// # Errors
     ///
     /// Returns [`DomainError`] if the input violates a domain invariant.
     pub fn reject(&mut self, actor: Uuid, reason: &str) -> DomainResult<()> {
-        if self.status != GasdsClaimStatus::InReview {
+        if self.status.is_terminal() {
             return Err(GasdsClaim::transition_error(self.status));
         }
         if reason.trim().is_empty() {
@@ -492,6 +497,9 @@ mod tests {
         assert!(claim.approved_at.is_some());
         assert!(claim.status.is_terminal());
         assert!(claim.status.is_approved());
+        assert!(claim
+            .reject(approver, "attempt to release an approval")
+            .is_err());
     }
 
     #[test]

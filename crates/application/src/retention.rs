@@ -1,15 +1,30 @@
 use chrono::{DateTime, Utc};
-use offering_domain::retention::{days_until_deadline, retention_deadline, RetentionStatus};
+use offering_domain::retention::{
+    days_until_deadline, retention_deadline, status as retention_status, RetentionStatus,
+};
 use offering_domain::tax_year::TaxYear;
 use offering_persistence::{
-    AuditRepository, BankDepositRepository, GasdsClaimRepository, GiftAidRepository,
-    OfferingRepository,
+    AuditRepository, BankDepositRepository, DonationRepository, GasdsClaimRepository,
+    GiftAidRepository,
 };
 use uuid::Uuid;
 
 use crate::audit::AuditLog;
 use crate::error::{unauthorized, AppResult};
 use crate::permissions::can_run_claim_reports;
+
+/// Use the receipt date when recorded. Without a receipt, prefer the
+/// declaration's end date, then its creation date. A backdated effective
+/// start does not establish when the declaration was received.
+pub(crate) fn declaration_record_date(
+    declaration: &offering_domain::entities::gift_aid::GiftAidDeclaration,
+) -> chrono::NaiveDate {
+    declaration
+        .received_at
+        .or(declaration.effective_until)
+        .unwrap_or(declaration.created_at)
+        .date_naive()
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetentionItem {
@@ -64,7 +79,7 @@ pub struct RetentionReport {
 
 #[derive(Clone)]
 pub struct RetentionService<'a> {
-    offerings: &'a dyn OfferingRepository,
+    donations: &'a dyn DonationRepository,
     gift_aid: &'a dyn GiftAidRepository,
     gasds_claims: &'a dyn GasdsClaimRepository,
     deposits: &'a dyn BankDepositRepository,
@@ -74,14 +89,14 @@ pub struct RetentionService<'a> {
 
 impl<'a> RetentionService<'a> {
     pub fn new(
-        offerings: &'a dyn OfferingRepository,
+        donations: &'a dyn DonationRepository,
         gift_aid: &'a dyn GiftAidRepository,
         gasds_claims: &'a dyn GasdsClaimRepository,
         deposits: &'a dyn BankDepositRepository,
         audit_repo: &'a dyn AuditRepository,
     ) -> Self {
         RetentionService {
-            offerings,
+            donations,
             gift_aid,
             gasds_claims,
             deposits,
@@ -130,42 +145,33 @@ impl<'a> RetentionService<'a> {
             warnings: Vec::new(),
         };
 
-        let offerings = self.offerings.list(None, None).await?;
-        for offering in &offerings {
-            for donation in offering.donations() {
-                // Retention follows the donation RECEIVED date (plan Phase 6):
-                // a backdated donation across 5 April belongs to the earlier
-                // tax year's window, not the recording date's.
-                let record_date = donation.date;
-                let status = RetentionStatus::classify(today, retention_deadline(record_date));
-                report.donations.add(status);
-                let item = RetentionItem {
-                    record_type: "Donation".into(),
-                    record_id: donation.id,
-                    detail: format!(
-                        "{} {} {}",
-                        offering.offering_number(),
-                        donation.donation_type,
-                        donation.payment_method
-                    ),
-                    record_date,
-                    tax_year: TaxYear::from_date(record_date),
-                    deadline: retention_deadline(record_date),
-                    days_remaining: days_until_deadline(record_date, today),
-                    status,
-                };
-                push_expired_or_expiring(&mut report, item);
-            }
+        // Preserve removed gifts for review, including those that were first
+        // recorded by an approved amendment. Use the collection day throughout.
+        let history = self.donations.retention_history(None).await?;
+        for donation in history.donations {
+            let record_date = donation.date;
+            let status = retention_status(record_date, today);
+            report.donations.add(status);
+            let item = RetentionItem {
+                record_type: "Donation".into(),
+                record_id: donation.id,
+                detail: format!(
+                    "{} {} {}",
+                    donation.offering_number, donation.donation_type, donation.payment_method
+                ),
+                record_date,
+                tax_year: TaxYear::from_date(record_date),
+                deadline: retention_deadline(record_date),
+                days_remaining: days_until_deadline(record_date, today),
+                status,
+            };
+            push_expired_or_expiring(&mut report, item);
         }
 
         let declarations = self.gift_aid.list(None, None).await?;
         for declaration in &declarations {
-            let record_date = declaration
-                .received_at
-                .or(declaration.effective_until)
-                .unwrap_or(declaration.created_at)
-                .date_naive();
-            let status = RetentionStatus::classify(today, retention_deadline(record_date));
+            let record_date = declaration_record_date(declaration);
+            let status = retention_status(record_date, today);
             report.gift_aid_declarations.add(status);
             let detail = format!("donor {}", declaration.donor_id);
             push_expired_or_expiring(
@@ -188,7 +194,7 @@ impl<'a> RetentionService<'a> {
             // Retention follows the CLAIMED tax year, not when the claim row
             // was created (plan Phase 6).
             let record_date = claim.tax_year.end_date();
-            let status = RetentionStatus::classify(today, retention_deadline(record_date));
+            let status = retention_status(record_date, today);
             report.gasds_claims.add(status);
             push_expired_or_expiring(
                 &mut report,
@@ -210,7 +216,7 @@ impl<'a> RetentionService<'a> {
             // Retention follows the banking date, not the record-creation
             // timestamp (plan Phase 6).
             let record_date = deposit.deposit_date.date_naive();
-            let status = RetentionStatus::classify(today, retention_deadline(record_date));
+            let status = retention_status(record_date, today);
             report.bank_deposits.add(status);
             push_expired_or_expiring(
                 &mut report,
@@ -234,7 +240,7 @@ impl<'a> RetentionService<'a> {
         let events = self.audit_repo.list().await?;
         for event in &events {
             let record_date = event.timestamp.date_naive();
-            let status = RetentionStatus::classify(today, retention_deadline(record_date));
+            let status = retention_status(record_date, today);
             report.audit_events.add(status);
             push_expired_or_expiring(
                 &mut report,

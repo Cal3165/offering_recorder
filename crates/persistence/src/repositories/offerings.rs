@@ -91,6 +91,21 @@ pub trait OfferingRepository: Send + Sync {
     async fn delete_all(&self) -> RepoResult<()>;
 }
 
+/// Historical evidence only. The reporting and erasure checks do not need
+/// the donor's contact details, payment reference or gift amount.
+pub struct RetainedDonation {
+    pub id: Uuid,
+    pub date: chrono::NaiveDate,
+    pub offering_number: String,
+    pub donation_type: offering_domain::donation_type::DonationType,
+    pub payment_method: offering_domain::payment_method::PaymentMethod,
+}
+
+pub struct DonationHistory {
+    pub donations: Vec<RetainedDonation>,
+    pub evidence_revision: i64,
+}
+
 #[async_trait]
 pub trait DonationRepository: Send + Sync {
     /// # Errors
@@ -109,6 +124,13 @@ pub trait DonationRepository: Send + Sync {
     ///
     /// Implementations return [`RepoError`] on storage failure.
     async fn list_by_donor(&self, donor_id: Uuid) -> RepoResult<Vec<Donation>>;
+    /// Original and approved additions, including gifts subsequently removed.
+    /// For a reused ID, retain the latest collection date in the requested
+    /// scope. The revision also covers declaration changes during redaction.
+    /// # Errors
+    ///
+    /// Returns an error on invalid evidence or storage failure.
+    async fn retention_history(&self, donor_id: Option<Uuid>) -> RepoResult<DonationHistory>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
@@ -152,11 +174,16 @@ pub trait AmendmentRepository: Send + Sync {
         &self,
         amendment: Amendment,
         expected_updated_at: chrono::DateTime<chrono::Utc>,
+        expected_approvals: Option<i64>,
     ) -> RepoResult<Amendment>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
-    async fn delete(&self, id: Uuid) -> RepoResult<()>;
+    async fn delete(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<()>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.

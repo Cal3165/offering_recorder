@@ -1,18 +1,16 @@
 use offering_domain::entities::user::User;
-use offering_domain::gasds::{GasdsCalculator, GasdsConfig, GasdsResult};
 use offering_domain::money::Money;
 use offering_domain::tax_year::TaxYear;
 use offering_persistence::{
-    AmendmentRepository, AuditRepository, BankDepositRepository, BookkeepingEntry,
-    DonorReportEntry, GasdsReportEntry, GdprReport, GiftAidReportEntry, GiftAidRepository,
-    IifDonationRow, MeetingRepository, OfferingRepository, ReportRepository,
+    AuditRepository, BankDepositRepository, BookkeepingEntry, DonorReportEntry, GasdsReportEntry,
+    GdprReport, GiftAidReportEntry, IifDonationRow, ReportRepository,
 };
 use uuid::Uuid;
 
 use crate::audit::AuditLog;
 use crate::error::{unauthorized, AppResult};
 use crate::permissions::{
-    can_run_bookkeeping_report, can_run_claim_reports, can_run_deposit_report,
+    can_manage_donors, can_run_bookkeeping_report, can_run_claim_reports, can_run_deposit_report,
 };
 
 /// Gift Aid claim readiness for one tax year (plan Phase 6.1): the eligible
@@ -34,32 +32,19 @@ pub struct GiftAidReadiness {
 #[derive(Clone)]
 pub struct ReportService<'a> {
     reports: &'a dyn ReportRepository,
-    offerings: &'a dyn OfferingRepository,
-    meetings: &'a dyn MeetingRepository,
-    gift_aid: &'a dyn GiftAidRepository,
     deposits: &'a dyn BankDepositRepository,
-    amendments: &'a dyn AmendmentRepository,
     audit: AuditLog<'a>,
 }
 
 impl<'a> ReportService<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         reports: &'a dyn ReportRepository,
-        offerings: &'a dyn OfferingRepository,
-        meetings: &'a dyn MeetingRepository,
-        gift_aid: &'a dyn GiftAidRepository,
         deposits: &'a dyn BankDepositRepository,
-        amendments: &'a dyn AmendmentRepository,
         audit_repo: &'a dyn AuditRepository,
     ) -> Self {
         ReportService {
             reports,
-            offerings,
-            meetings,
-            gift_aid,
             deposits,
-            amendments,
             audit: AuditLog::new(audit_repo),
         }
     }
@@ -192,6 +177,11 @@ impl<'a> ReportService<'a> {
     /// Returns [`AppError`] for unauthorized actors, missing records, conflicting state, or repository failures.
     pub async fn gdpr_report(&self, actor: &User, donor_id: Uuid) -> AppResult<GdprReport> {
         Self::require_claim_reports_permission(actor)?;
+        // The export contains the full profile, including contact details
+        // withheld from the limited selector used for declarations.
+        if !can_manage_donors(actor) {
+            return Err(unauthorized("export donor personal data"));
+        }
         let report = self.reports.gdpr_report(donor_id).await?;
         // Phase 5.3: a subject-access export is the most sensitive report —
         // the audit event carries the subject id as `entity_id` so a SAR can
@@ -330,73 +320,7 @@ impl<'a> ReportService<'a> {
         end: chrono::NaiveDate,
     ) -> AppResult<Vec<GasdsReportEntry>> {
         Self::require_claim_reports_permission(actor)?;
-        let stored = self
-            .offerings
-            .list_by_date_range(start, end, None, None)
-            .await?;
-        // Current (post-amendment) state, like the claim paths (plan Phase 4.6).
-        let offerings =
-            crate::offerings::apply_approved_amendments(self.amendments, stored).await?;
-        let declarations = self.gift_aid.list(None, None).await?;
-
-        let mut by_donor: std::collections::HashMap<
-            Uuid,
-            Vec<offering_domain::entities::GiftAidDeclaration>,
-        > = std::collections::HashMap::new();
-        for d in &declarations {
-            by_donor.entry(d.donor_id).or_default().push(d.clone());
-        }
-
-        let mut by_meeting: std::collections::HashMap<
-            Uuid,
-            Vec<offering_domain::entities::Offering>,
-        > = std::collections::HashMap::new();
-        for o in &offerings {
-            by_meeting
-                .entry(o.meeting_id())
-                .or_default()
-                .push(o.clone());
-        }
-
-        let mut entries = Vec::new();
-        for (meeting_id, meeting_offerings) in by_meeting {
-            let result: GasdsResult = GasdsCalculator::calculate_period(
-                &meeting_offerings,
-                &by_donor,
-                &GasdsConfig::default(),
-            )?;
-            // Attendance is the LARGEST single collection in the range (plan
-            // Phase 5.1): summing headcounts across weeks is meaningless for
-            // HMRC's per-collection test. The frontend labels this accordingly.
-            let attendance: u32 = meeting_offerings
-                .iter()
-                .filter_map(offering_domain::entities::offering::Offering::attendance)
-                .max()
-                .unwrap_or(0);
-            let meeting_name = self
-                .meetings
-                .get(meeting_id)
-                .await?
-                .map_or_else(|| "Unknown".to_string(), |m| m.name);
-            // `eligible_before_matching` (plan Phase 4.5): the Gift Aid
-            // matching limit and annual ceiling are year-scoped and applied
-            // when a claim is prepared (see claim_readiness), not in an
-            // arbitrary date-range report. Never present this column as a
-            // final claim figure.
-            entries.push(GasdsReportEntry {
-                meeting_id,
-                meeting_name,
-                attendance: if attendance == 0 {
-                    None
-                } else {
-                    Some(attendance)
-                },
-                eligible_amount: result.eligible_amount,
-                eligible_before_matching: result.eligible_amount,
-            });
-        }
-        entries.sort_by_key(|e| e.meeting_id);
-
+        let entries = self.reports.gasds_report(start, end).await?;
         self.audit
             .record(
                 actor,
@@ -503,21 +427,16 @@ fn build_iif(rows: &[IifDonationRow]) -> String {
             "Offering {} - {} ({})",
             row.offering_number, row.donation_type, row.payment_method
         ));
-        let debit_spl_id = trns_id.saturating_mul(2).saturating_sub(1);
-        let credit_spl_id = trns_id.saturating_mul(2);
-
+        // Each journal debits the funds received and credits donation income.
         let _ = writeln!(
             out,
-            "TRNS\t{trns_id}\tGENERAL JOURNAL\t{date}\t{IIF_INCOME_ACCOUNT}\t{name}\t{amount}\t{memo}"
+            "TRNS\t{trns_id}\tGENERAL JOURNAL\t{date}\t{IIF_OFFSET_ACCOUNT}\t{name}\t{amount}\t{memo}"
         );
         let _ = writeln!(
             out,
-            "SPL\t{debit_spl_id}\tGENERAL JOURNAL\t{date}\t{IIF_INCOME_ACCOUNT}\t{name}\t{amount}\t{memo}"
+            "SPL\t{trns_id}\tGENERAL JOURNAL\t{date}\t{IIF_INCOME_ACCOUNT}\t{name}\t{neg_amount}\t{memo}"
         );
-        let _ = writeln!(
-            out,
-            "SPL\t{credit_spl_id}\tGENERAL JOURNAL\t{date}\t{IIF_OFFSET_ACCOUNT}\t{name}\t{neg_amount}\t{memo}"
-        );
+        out.push_str("ENDTRNS\n");
     }
     out
 }
@@ -559,14 +478,18 @@ mod tests {
         // column values are serde JSON like `"Tithe"` including quotes.
         assert!(out.contains("- Tithe (Cash)"));
         assert!(!out.contains("\"Tithe\""));
-        let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("SPL\t")).collect();
-        assert_eq!(lines.len(), 4);
-        let totals: f64 = lines
-            .iter()
-            .filter_map(|l| l.split('\t').nth(6))
-            .filter_map(|a| a.parse::<f64>().ok())
-            .sum();
-        assert!(totals.abs() < 0.001);
+        let lines: Vec<&str> = out.lines().skip(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "TRNS\t1\tGENERAL JOURNAL\t06/01/2026\tUndeposited Funds\tJohn Smith\t20.00\tOffering 2026/06/0001 - Tithe (Cash)",
+                "SPL\t1\tGENERAL JOURNAL\t06/01/2026\tDonations\tJohn Smith\t-20.00\tOffering 2026/06/0001 - Tithe (Cash)",
+                "ENDTRNS",
+                "TRNS\t2\tGENERAL JOURNAL\t06/02/2026\tUndeposited Funds\tAnonymous\t3.50\tOffering 2026/06/0001 - Tithe (Cash)",
+                "SPL\t2\tGENERAL JOURNAL\t06/02/2026\tDonations\tAnonymous\t-3.50\tOffering 2026/06/0001 - Tithe (Cash)",
+                "ENDTRNS",
+            ]
+        );
     }
 
     #[test]

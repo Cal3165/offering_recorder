@@ -15,7 +15,7 @@
   onMount(async () => {
     try {
       const [m, active, locked] = await Promise.all([
-        listMeetings(),
+        listMeetings().catch(() => []),
         listActiveOfferings(1000),
         listLockedOfferings(10),
       ]);

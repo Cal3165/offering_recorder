@@ -162,28 +162,14 @@ pub fn decrypt_file(src: &Path, passphrase: &str) -> InfraResult<Vec<u8>> {
 ///   integrity check on ciphertext.
 #[must_use]
 pub fn is_encrypted(path: &Path) -> bool {
-    let has_enc_hint = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("enc"));
-    let content = fs::read(path).ok();
-    match content {
-        None => has_enc_hint,
-        Some(bytes) => {
-            if bytes.starts_with(SQLITE_MAGIC) {
-                return false;
-            }
-            if bytes.len() < MIN_SEALED_LEN {
-                return false;
-            }
-            if has_enc_hint {
-                return true;
-            }
-            // No hint and not SQLite: could be a renamed sealed backup.
-            // Plaintext backups are always SQLite files, so anything else of
-            // sealable length is treated as sealed and offered to decryption
-            // (a wrong guess still fails safe with a decrypt error).
-            true
-        }
+    use std::io::Read;
+    let mut header = [0; MIN_SEALED_LEN];
+    match fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)) {
+        Ok(()) => !header.starts_with(SQLITE_MAGIC),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(_) => path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("enc")),
     }
 }
 

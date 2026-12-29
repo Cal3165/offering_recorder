@@ -9,7 +9,12 @@ pub trait BankDepositRepository: Send + Sync {
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
-    async fn create(&self, deposit: BankDeposit) -> RepoResult<BankDeposit>;
+    /// Each item must still have the approval count used to validate it.
+    async fn create(
+        &self,
+        deposit: BankDeposit,
+        expected_approvals: &[usize],
+    ) -> RepoResult<BankDeposit>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
@@ -36,7 +41,11 @@ pub trait BankDepositRepository: Send + Sync {
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
-    async fn delete(&self, id: Uuid) -> RepoResult<()>;
+    async fn delete(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<()>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.

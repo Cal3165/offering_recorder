@@ -46,7 +46,7 @@ impl<'a> BankingService<'a> {
     async fn current_offering(
         &self,
         offering_id: Uuid,
-    ) -> AppResult<offering_domain::entities::offering::Offering> {
+    ) -> AppResult<(offering_domain::entities::offering::Offering, usize)> {
         let stored = self
             .offerings
             .get(offering_id)
@@ -56,13 +56,15 @@ impl<'a> BankingService<'a> {
             .amendments
             .approved_amendments_for_offering(offering_id)
             .await?;
-        if approved.is_empty() {
-            Ok(stored)
+        let count = approved.len();
+        let current = if approved.is_empty() {
+            stored
         } else {
-            Ok(OfferingReconstruction::from_amendments(stored, approved)?
+            OfferingReconstruction::from_amendments(stored, approved)?
                 .current()
-                .clone())
-        }
+                .clone()
+        };
+        Ok((current, count))
     }
 
     /// # Errors
@@ -93,7 +95,7 @@ impl<'a> BankingService<'a> {
             }
         }
 
-        let mut items = Vec::new();
+        let mut revisions = Vec::with_capacity(offering_ids.len());
         for offering_id in offering_ids {
             // Snapshot the CURRENT offering (plan Phase 4.1): approved
             // amendments applied first, so a correction approved before
@@ -106,11 +108,21 @@ impl<'a> BankingService<'a> {
             // readiness excludes the unbanked difference with a shortfall
             // warning until the deposit is deleted and re-taken (re-bank
             // flow — deletion is blocked once actuals are recorded).
-            let offering = self.current_offering(offering_id).await?;
+            let (offering, revision) = self.current_offering(offering_id).await?;
             if !offering.is_locked() {
                 return Err(crate::error::AppError::Validation(
                     "only locked offerings can be banked".into(),
                 ));
+            }
+            if let Some(issue) = crate::validation::ValidationService::validate(&offering)
+                .into_iter()
+                .find(|issue| issue.blocking)
+            {
+                return Err(crate::error::AppError::Validation(format!(
+                    "Resolve the correction to offering {} before banking. {}",
+                    offering.offering_number(),
+                    issue.message
+                )));
             }
             // Checked summation (plan Phase 6): wrapping i64 sums would hide
             // corrupt totals; overflow now fails the deposit loudly.
@@ -119,13 +131,6 @@ impl<'a> BankingService<'a> {
                     .donations()
                     .iter()
                     .filter(|d| d.payment_method == PaymentMethod::Cash)
-                    .map(|d| d.amount),
-            )?;
-            let cheque_donations = offering_domain::money::Money::sum(
-                offering
-                    .donations()
-                    .iter()
-                    .filter(|d| d.payment_method == PaymentMethod::Cheque)
                     .map(|d| d.amount),
             )?;
             let other_donations = offering_domain::money::Money::sum(
@@ -150,17 +155,15 @@ impl<'a> BankingService<'a> {
             )
             .unwrap_or(u32::MAX);
             let donation_count = u32::try_from(offering.donations().len()).unwrap_or(u32::MAX);
-            items.push(BankDepositItem {
+            deposit.add_item(BankDepositItem {
                 offering_id: offering.id(),
                 cash_amount: cash_donations,
-                cheque_amount: cheque_donations,
+                cheque_amount: offering.cheque_total()?,
                 other_amount: other_donations,
                 donor_count,
                 donation_count,
-            });
-        }
-        for item in items {
-            deposit.add_item(item)?;
+            })?;
+            revisions.push(revision);
         }
 
         // The PK on bank_deposit_items(offering_id) backs the pre-check above:
@@ -168,12 +171,16 @@ impl<'a> BankingService<'a> {
         // (Phase 4.3 keeps the single-deposit-per-offering PK; splits across
         // deposits are not supported) instead of a raw constraint message
         // (review O9).
-        let deposit = self.deposits.create(deposit).await.map_err(|e| match e {
-            offering_persistence::RepoError::Conflict(_) => {
-                crate::error::AppError::AlreadyDeposited
-            }
-            other => other.into(),
-        })?;
+        let deposit = self
+            .deposits
+            .create(deposit, &revisions)
+            .await
+            .map_err(|e| match e {
+                offering_persistence::RepoError::Conflict(_) => {
+                    crate::error::AppError::AlreadyDeposited
+                }
+                other => other.into(),
+            })?;
         self.audit
             .record(
                 actor,
@@ -279,7 +286,7 @@ impl<'a> BankingService<'a> {
             ));
         }
         let old = crate::audit::state_json(&deposit);
-        self.deposits.delete(deposit_id).await?;
+        self.deposits.delete(deposit_id, deposit.updated_at).await?;
         self.audit
             .record(
                 actor,
@@ -348,10 +355,13 @@ impl<'a> BankingService<'a> {
 
         let mut candidates = Vec::new();
         for offering in all {
-            if !offering.is_locked() {
+            if !offering.is_locked() || deposited_ids.contains(&offering.id()) {
                 continue;
             }
-            if deposited_ids.contains(&offering.id()) {
+            if crate::validation::ValidationService::validate(&offering)
+                .iter()
+                .any(|issue| issue.blocking)
+            {
                 continue;
             }
             let meeting_name = meetings

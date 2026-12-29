@@ -8,7 +8,7 @@ use offering_domain::entities::meeting::{Meeting, MeetingEventType};
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_meeting(
     state: State<'_, AppState>,
     name: String,
@@ -16,7 +16,7 @@ pub async fn create_meeting(
     time_of_day: String,
     estimated_attendance: Option<u32>,
 ) -> Result<Meeting, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .meetings
@@ -34,9 +34,9 @@ pub async fn create_meeting(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_meetings(state: State<'_, AppState>) -> Result<Vec<Meeting>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .meetings
@@ -48,13 +48,13 @@ pub async fn list_meetings(state: State<'_, AppState>) -> Result<Vec<Meeting>, A
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn set_meeting_active(
     state: State<'_, AppState>,
     meeting_id: String,
     active: bool,
 ) -> Result<Meeting, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&meeting_id)?;
     state
         .services
@@ -67,7 +67,7 @@ pub async fn set_meeting_active(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn update_meeting(
     state: State<'_, AppState>,
     meeting_id: String,
@@ -75,7 +75,7 @@ pub async fn update_meeting(
     day_of_week: u8,
     time_of_day: String,
 ) -> Result<Meeting, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&meeting_id)?;
     state
         .services
@@ -88,7 +88,7 @@ pub async fn update_meeting(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn set_meeting_event_details(
     state: State<'_, AppState>,
     meeting_id: String,
@@ -96,7 +96,7 @@ pub async fn set_meeting_event_details(
     event_type: MeetingEventType,
     estimated_attendance: Option<u32>,
 ) -> Result<Meeting, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&meeting_id)?;
     let building_id = community_building_id.map(|s| parse_uuid(&s)).transpose()?;
     state

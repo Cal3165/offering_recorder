@@ -931,6 +931,11 @@ export component RecorderWindow inherits Window {
                             }
                         }
                     }
+                    if (root.can-counter-sign || root.can-checker-sign) && (root.attendance-dirty || root.cash-dirty): Text {
+                        text: "Save attendance and cash edits or refresh to discard them before signing.";
+                        wrap: word-wrap;
+                        color: Theme.text-primary;
+                    }
                     if root.can-counter-sign || root.can-checker-sign: Field {
                         label: "Guest signer name (optional — leave blank to sign as yourself)";
                         placeholder: "Guest full name";
@@ -996,13 +1001,13 @@ export component RecorderWindow inherits Window {
                         if root.can-counter-sign: ActionButton {
                             text: "Counter sign";
                             kind: "primary";
-                            enabled: !root.busy;
+                            enabled: !root.busy && !root.attendance-dirty && !root.cash-dirty;
                             clicked => { root.counter-sign(root.sign-guest-name); }
                         }
                         if root.can-checker-sign: ActionButton {
                             text: "Checker sign";
                             kind: "primary";
-                            enabled: !root.busy;
+                            enabled: !root.busy && !root.attendance-dirty && !root.cash-dirty;
                             clicked => { root.checker-sign(root.sign-guest-name); }
                         }
                         if root.can-lock-offering && !root.confirm-lock: ActionButton {

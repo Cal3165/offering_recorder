@@ -10,9 +10,9 @@ use offering_domain::entities::donor::Donor;
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_donors(state: State<'_, AppState>) -> Result<Vec<Donor>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .donors
@@ -24,9 +24,9 @@ pub async fn list_donors(state: State<'_, AppState>) -> Result<Vec<Donor>, AppEr
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_active_donors(state: State<'_, AppState>) -> Result<Vec<Donor>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .donors
@@ -38,12 +38,12 @@ pub async fn list_active_donors(state: State<'_, AppState>) -> Result<Vec<Donor>
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn get_donor(
     state: State<'_, AppState>,
     donor_id: String,
 ) -> Result<Option<Donor>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -56,13 +56,13 @@ pub async fn get_donor(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn search_donors(
     state: State<'_, AppState>,
     query: String,
     include_inactive: bool,
 ) -> Result<Vec<Donor>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     check_char_len(&query, MAX_SEARCH_QUERY_CHARS, "query").map_err(AppErrorDto::from)?;
     state
         .services
@@ -75,13 +75,13 @@ pub async fn search_donors(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_donor(
     state: State<'_, AppState>,
     input: CreateDonorInput,
     confirm_no_duplicate: bool,
 ) -> Result<Donor, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .donors
@@ -93,13 +93,13 @@ pub async fn create_donor(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn update_donor(
     state: State<'_, AppState>,
     donor_id: String,
     input: CreateDonorInput,
 ) -> Result<Donor, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -112,13 +112,13 @@ pub async fn update_donor(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn set_donor_active(
     state: State<'_, AppState>,
     donor_id: String,
     active: bool,
 ) -> Result<Donor, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -133,13 +133,13 @@ pub async fn set_donor_active(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn redact_donor_pii(
     state: State<'_, AppState>,
     donor_id: String,
     reason: String,
 ) -> Result<Donor, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     check_char_len(&reason, MAX_REASON_CHARS, "reason").map_err(AppErrorDto::from)?;
     let id = parse_uuid(&donor_id)?;
     state

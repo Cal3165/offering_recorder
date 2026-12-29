@@ -15,7 +15,6 @@ pub use offering_domain::entities::gasds_claim::{GasdsClaimMethod, GasdsClaimSta
 pub use offering_domain::entities::meeting::MeetingEventType;
 pub use offering_domain::entities::offering::OfferingStatus;
 pub use offering_domain::entities::role::{Role, RoleSet};
-pub use offering_domain::gasds::GasdsConfig;
 pub use offering_domain::payment_method::PaymentMethod;
 pub use offering_domain::tax_year::TaxYear;
 pub use offering_infrastructure::db::connect_in_memory;
@@ -788,7 +787,7 @@ pub async fn sign_verify_and_lock(
     assert_eq!(after_lock.donation_total().unwrap().pence(), 3000);
     let gasds = services
         .offerings
-        .gasds_for_offering(checker, offering_id, &GasdsConfig::default())
+        .gasds_for_offering(checker, offering_id)
         .await
         .unwrap();
     assert!(gasds.eligible_amount.pence() >= 1000);

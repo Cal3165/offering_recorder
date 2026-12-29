@@ -106,13 +106,11 @@ impl<'a> AmendmentService<'a> {
         actor: &User,
         offering_id: Uuid,
     ) -> AppResult<Vec<ValidationIssue>> {
-        ViewPermission::ReadOfferings.check(actor)?;
         let offering = self
-            .offerings
-            .get(offering_id)
+            .reconstruction(actor, offering_id)
             .await?
             .ok_or_else(|| crate::error::AppError::NotFound("offering not found".into()))?;
-        Ok(ValidationService::validate(&offering))
+        Ok(ValidationService::validate(offering.current()))
     }
 
     /// # Errors
@@ -172,7 +170,7 @@ impl<'a> AmendmentService<'a> {
         amendment.counter_sign(Self::signature_for(actor, guest_name))?;
         let amendment = self
             .amendments
-            .update(amendment, expected_updated_at)
+            .update(amendment, expected_updated_at, None)
             .await?;
         self.audit
             .record(
@@ -214,7 +212,7 @@ impl<'a> AmendmentService<'a> {
         amendment.checker_sign(checker_sig)?;
         let amendment = self
             .amendments
-            .update(amendment, expected_updated_at)
+            .update(amendment, expected_updated_at, None)
             .await?;
         self.audit
             .record(
@@ -286,7 +284,7 @@ impl<'a> AmendmentService<'a> {
         // see the Phase 4.1 re-bank flow) are ADVISORY: they ride loudly in
         // the approval audit reason and the operational log instead of
         // blocking, so multi-step corrections keep working.
-        let coherence_warnings: Vec<String> = {
+        let (coherence_warnings, expected_approvals) = {
             let stored = self
                 .require_stored_offering(amendment.offering_id())
                 .await?;
@@ -300,6 +298,8 @@ impl<'a> AmendmentService<'a> {
                     "cannot approve amendment in its current state: {e}"
                 ))
             })?;
+            let revision = i64::try_from(approved.len())
+                .map_err(|_| crate::error::AppError::Validation("Too many amendments".into()))?;
             approved.push(simulated);
             let current = OfferingReconstruction::from_amendments(stored, approved)?
                 .current()
@@ -317,14 +317,14 @@ impl<'a> AmendmentService<'a> {
                     "approving amendment leaves coherence issues; a follow-up amendment may be needed"
                 );
             }
-            blocking
+            (blocking, revision)
         };
         // Snapshot for optimistic-concurrency check at save time (review O27).
         let expected_updated_at = amendment.updated_at();
         amendment.approve(actor.id)?;
         let amendment = self
             .amendments
-            .update(amendment, expected_updated_at)
+            .update(amendment, expected_updated_at, Some(expected_approvals))
             .await?;
         let mut reason = "amendment approved".to_string();
         if banked {
@@ -376,7 +376,7 @@ impl<'a> AmendmentService<'a> {
         amendment.withdraw_signature()?;
         let amendment = self
             .amendments
-            .update(amendment, expected_updated_at)
+            .update(amendment, expected_updated_at, None)
             .await?;
         self.audit
             .record(
@@ -417,7 +417,9 @@ impl<'a> AmendmentService<'a> {
             ));
         }
         let old = crate::audit::state_json(&amendment);
-        self.amendments.delete(amendment_id).await?;
+        self.amendments
+            .delete(amendment_id, amendment.updated_at())
+            .await?;
         self.audit
             .record(
                 actor,

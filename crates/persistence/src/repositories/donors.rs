@@ -35,6 +35,17 @@ pub trait DonorRepository: Send + Sync {
         donor: Donor,
         expected_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> RepoResult<Donor>;
+    /// Reject redaction if any donation, amendment or declaration changed
+    /// during the check, even if the donor itself was unchanged.
+    /// # Errors
+    ///
+    /// Returns a conflict on stale evidence or an error on storage failure.
+    async fn redact(
+        &self,
+        donor: Donor,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+        evidence_revision: i64,
+    ) -> RepoResult<Donor>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
@@ -166,7 +177,11 @@ pub trait DeclarationAmendmentRepository: Send + Sync {
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
-    async fn delete(&self, id: Uuid) -> RepoResult<()>;
+    async fn delete(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<()>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.

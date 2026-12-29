@@ -10,14 +10,14 @@ use offering_domain::entities::bank_deposit::BankDeposit;
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn create_deposit(
     state: State<'_, AppState>,
     offering_ids: Vec<String>,
     deposit_date: chrono::DateTime<chrono::Utc>,
     reference: Option<String>,
 ) -> Result<BankDeposit, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     check_count(offering_ids.len(), MAX_OFFERING_IDS, "offering_ids").map_err(AppErrorDto::from)?;
     let ids = offering_ids
         .iter()
@@ -34,7 +34,7 @@ pub async fn create_deposit(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn record_deposit_actuals(
     state: State<'_, AppState>,
     deposit_id: String,
@@ -42,7 +42,7 @@ pub async fn record_deposit_actuals(
     actual_cheques_pence: i64,
     actual_other_pence: i64,
 ) -> Result<BankDeposit, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&deposit_id)?;
     state
         .services
@@ -61,9 +61,9 @@ pub async fn record_deposit_actuals(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_deposits(state: State<'_, AppState>) -> Result<Vec<BankDeposit>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .banking
@@ -75,12 +75,12 @@ pub async fn list_deposits(state: State<'_, AppState>) -> Result<Vec<BankDeposit
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn delete_deposit(
     state: State<'_, AppState>,
     deposit_id: String,
 ) -> Result<(), AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&deposit_id)?;
     state
         .services
@@ -93,11 +93,11 @@ pub async fn delete_deposit(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn available_offerings_for_deposit(
     state: State<'_, AppState>,
 ) -> Result<Vec<DepositCandidate>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .banking

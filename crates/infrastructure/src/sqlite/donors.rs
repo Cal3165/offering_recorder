@@ -19,6 +19,56 @@ impl SqliteDonorRepository {
     pub fn new(pool: SharedPool) -> Self {
         SqliteDonorRepository { pool }
     }
+
+    async fn save_donor(
+        &self,
+        donor: Donor,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+        evidence_revision: Option<i64>,
+    ) -> RepoResult<Donor> {
+        // Optimistic concurrency (plan Phase 8.1): a save based on a stale
+        // read is rejected instead of silently overwriting the newer state.
+        let result = sqlx::query(
+            "UPDATE donors SET first_name = ?, last_name = ?, preferred_name = ?, donor_type = ?, address_line1 = ?, address_line2 = ?, address_line3 = ?, postcode = ?, email = ?, phone = ?, lawful_basis = ?, privacy_notice_version = ?, is_active = ?, updated_at = ? WHERE id = ? AND updated_at = ?
+            AND (? IS NULL OR ? = (SELECT revision FROM gasds_evidence WHERE singleton = 1))",
+        )
+        .bind(&donor.first_name)
+        .bind(&donor.last_name)
+        .bind(&donor.preferred_name)
+        .bind(donor.donor_type.to_string())
+        .bind(donor.address.as_ref().map(|a| a.line1.clone()))
+        .bind(donor.address.as_ref().and_then(|a| a.line2.clone()))
+        .bind(donor.address.as_ref().and_then(|a| a.line3.clone()))
+        .bind(donor.address.as_ref().map(|a| a.postcode.as_str()))
+        .bind(&donor.email)
+        .bind(&donor.phone)
+        .bind(donor.lawful_basis.map(|b| b.to_string()))
+        .bind(&donor.privacy_notice_version)
+        .bind(donor.is_active)
+        .bind(donor.updated_at)
+        .bind(donor.id)
+        .bind(expected_updated_at)
+        .bind(evidence_revision)
+        .bind(evidence_revision)
+        .execute(&self.pool.get())
+        .await
+        .map_err(map_db_err)?;
+        if result.rows_affected() == 0 {
+            let exists = sqlx::query("SELECT 1 AS one FROM donors WHERE id = ?")
+                .bind(donor.id)
+                .fetch_optional(&self.pool.get())
+                .await
+                .map_err(map_db_err)?;
+            if exists.is_some() {
+                return Err(RepoError::Conflict(
+                    "donor or supporting records changed during the operation. Reload and retry"
+                        .into(),
+                ));
+            }
+            return Err(RepoError::NotFound);
+        }
+        Ok(donor)
+    }
 }
 
 #[must_use]
@@ -145,44 +195,17 @@ impl DonorRepository for SqliteDonorRepository {
         donor: Donor,
         expected_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> RepoResult<Donor> {
-        // Optimistic concurrency (plan Phase 8.1): a save based on a stale
-        // read is rejected instead of silently overwriting the newer state.
-        let result = sqlx::query(
-            "UPDATE donors SET first_name = ?, last_name = ?, preferred_name = ?, donor_type = ?, address_line1 = ?, address_line2 = ?, address_line3 = ?, postcode = ?, email = ?, phone = ?, lawful_basis = ?, privacy_notice_version = ?, is_active = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
-        )
-        .bind(&donor.first_name)
-        .bind(&donor.last_name)
-        .bind(&donor.preferred_name)
-        .bind(donor.donor_type.to_string())
-        .bind(donor.address.as_ref().map(|a| a.line1.clone()))
-        .bind(donor.address.as_ref().and_then(|a| a.line2.clone()))
-        .bind(donor.address.as_ref().and_then(|a| a.line3.clone()))
-        .bind(donor.address.as_ref().map(|a| a.postcode.as_str()))
-        .bind(&donor.email)
-        .bind(&donor.phone)
-        .bind(donor.lawful_basis.map(|b| b.to_string()))
-        .bind(&donor.privacy_notice_version)
-        .bind(donor.is_active)
-        .bind(donor.updated_at)
-        .bind(donor.id)
-        .bind(expected_updated_at)
-        .execute(&self.pool.get())
-        .await
-        .map_err(map_db_err)?;
-        if result.rows_affected() == 0 {
-            let exists = sqlx::query("SELECT 1 AS one FROM donors WHERE id = ?")
-                .bind(donor.id)
-                .fetch_optional(&self.pool.get())
-                .await
-                .map_err(map_db_err)?;
-            if exists.is_some() {
-                return Err(RepoError::Conflict(
-                    "donor was modified by another operation; reload and retry".into(),
-                ));
-            }
-            return Err(RepoError::NotFound);
-        }
-        Ok(donor)
+        self.save_donor(donor, expected_updated_at, None).await
+    }
+
+    async fn redact(
+        &self,
+        donor: Donor,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+        evidence_revision: i64,
+    ) -> RepoResult<Donor> {
+        self.save_donor(donor, expected_updated_at, Some(evidence_revision))
+            .await
     }
 
     async fn delete(&self, id: Uuid) -> RepoResult<()> {

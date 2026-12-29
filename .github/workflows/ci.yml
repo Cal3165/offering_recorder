@@ -35,6 +35,12 @@ jobs:
              ! git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/changed-files"; then
             rust=true frontend=true slint=true audit=true
           else
+            # SQLx checks the complete file, including comments. New versions
+            # are allowed, edits and removals break installed databases.
+            if ! git diff --quiet --no-renames --diff-filter=a "$BASE" HEAD -- 'migrations/*.sql'; then
+              echo "::error::Published SQL migrations must stay unchanged. Add a new migration."
+              exit 1
+            fi
             while IFS= read -r -d '' path; do
               case "$path" in
                 .github/workflows/*|.cargo/*|rust-toolchain*)
@@ -45,9 +51,11 @@ jobs:
                   rust=true slint=true ;;
                 src-slint/*)
                   slint=true ;;
+                src-tauri/tests/wire.json)
+                  rust=true frontend=true ;;
                 src-tauri/*)
                   rust=true ;;
-                src/*|static/*|package.json|bun.lock|*.config.*|tsconfig.json)
+                src/*|tests/*|static/*|package.json|bun.lock|*.config.*|tsconfig.json)
                   rust=true frontend=true ;;
               esac
             done < "$RUNNER_TEMP/changed-files"
@@ -68,6 +76,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Check local collection dates across British Summer Time
+        run: TZ=Europe/London cargo test --locked -p offering-application --test report_corrections
   frontend:
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
@@ -77,6 +87,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run check
+      - run: bun run test
+      - run: bun tests/capture-ipc.mjs | diff -u src-tauri/tests/wire.json -
       - run: bun run build
   slint:
     needs: changes
@@ -89,7 +101,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libwayland-dev libxkbcommon-dev
-      - run: cargo check --locked --all-targets --manifest-path src-slint/Cargo.toml
+      - run: cargo test --locked --manifest-path src-slint/Cargo.toml
 
   audit:
     needs: changes

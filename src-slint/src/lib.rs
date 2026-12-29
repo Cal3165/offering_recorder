@@ -71,6 +71,7 @@ enum Update {
 struct UiState {
     visible_sections: Vec<(i32, &'static str)>,
     current_section_id: i32,
+    can_export_subject: bool,
     saved_attendance: String,
     saved_cash: CashTotal,
 }
@@ -199,6 +200,26 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
             return;
         };
         if window.get_busy() {
+            return;
+        }
+        // Guard the callbacks too, including shortcuts and the Checking workspace.
+        let signing = match &action {
+            Ok(Action::CounterSign(_) | Action::CheckerSign(_)) => true,
+            Ok(Action::Workspace(Request::Run {
+                section, operation, ..
+            })) => workspace::catalog::operation(*section, *operation)
+                .is_some_and(|op| matches!(op.id, "counter" | "checker")),
+            _ => false,
+        };
+        if signing && (window.get_attendance_dirty() || window.get_cash_dirty()) {
+            show_error(
+                &window,
+                "Save attendance and cash edits or refresh to discard them before signing.",
+            );
+            return;
+        }
+        if matches!(update, Update::Export) && !window.get_workspace_result_exportable() {
+            show_error(&window, "Generate a new result before saving.");
             return;
         }
         match action {
@@ -443,7 +464,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
                 row.value = value;
                 model.set_row_data(index as usize, row);
             }
-            window.set_workspace_confirming(false);
+            invalidate_workspace_result(&window);
         }
     });
 
@@ -462,7 +483,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
             .row_data(choice as usize)
             .map(|value| value.to_string())
             .unwrap_or_default();
-        window.set_workspace_confirming(false);
+        invalidate_workspace_result(&window);
         if row.multiple {
             if key.is_empty() {
                 return;
@@ -519,7 +540,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
                 row.chips = build_chips(&items, &row.keys, &row.choices);
                 model.set_row_data(index as usize, row);
             }
-            window.set_workspace_confirming(false);
+            invalidate_workspace_result(&window);
         }
     });
 
@@ -532,7 +553,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
                 row.chips = ModelRc::new(VecModel::default());
                 model.set_row_data(index as usize, row);
             }
-            window.set_workspace_confirming(false);
+            invalidate_workspace_result(&window);
         }
     });
 
@@ -575,7 +596,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
                         row.value = path.into();
                         model.set_row_data(index as usize, row);
                     }
-                    window.set_workspace_confirming(false);
+                    invalidate_workspace_result(&window);
                 }
                 Ok(None) => {}
                 Err(err) => show_error(&window, err.to_string()),
@@ -605,7 +626,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
                     }
                 }
             }
-            window.set_workspace_confirming(false);
+            invalidate_workspace_result(&window);
         }
     });
 
@@ -613,6 +634,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
     let handle = window.as_weak();
     window.on_workspace_apply_date_preset(move |preset| {
         if let Some(window) = handle.upgrade() {
+            invalidate_workspace_result(&window);
             let section_id = UI_STATE.with(|cell| cell.borrow().current_section_id);
             let operation = window.get_workspace_action();
             let fields = workspace_values(&window);
@@ -632,7 +654,7 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
     let handle = window.as_weak();
     window.on_workspace_reload(move || {
         if let Some(window) = handle.upgrade() {
-            window.set_workspace_confirming(false);
+            invalidate_workspace_result(&window);
             let section_id = UI_STATE.with(|cell| cell.borrow().current_section_id);
             let operation = window.get_workspace_action();
             let fields = workspace_values(&window);
@@ -725,11 +747,28 @@ fn bind_callbacks(window: &RecorderWindow, sender: mpsc::UnboundedSender<(Action
     });
 }
 
+// Text edits and chip changes can stay entirely on the UI thread.
+fn invalidate_workspace_result(window: &RecorderWindow) {
+    window.set_workspace_confirming(false);
+    window.set_workspace_export_path("".into());
+    window.set_workspace_result_title("".into());
+    window.set_workspace_result_text("".into());
+    window.set_workspace_result_extension("".into());
+    window.set_workspace_result_exportable(false);
+    window.set_workspace_result_monospace(false);
+    window.set_dashboard_metrics(ModelRc::new(VecModel::default()));
+    window.set_dashboard_warnings(ModelRc::new(VecModel::default()));
+}
+
 fn prepare_workspace_loading(window: &RecorderWindow, section_id: i32, operation: i32) {
+    invalidate_workspace_result(window);
     window.set_workspace_actions(labels(
-        workspace::catalog::action_names(section_id)
-            .into_iter()
-            .map(str::to_owned),
+        workspace::catalog::action_names(
+            section_id,
+            UI_STATE.with(|cell| cell.borrow().can_export_subject),
+        )
+        .into_iter()
+        .map(str::to_owned),
     ));
     window.set_workspace_action(operation);
     window.set_workspace_configured(false);
@@ -989,6 +1028,10 @@ fn present(window: &RecorderWindow, view: View, update: Update, state: &mut UiSt
         .unwrap_or_default();
     window.set_operator_roles(roles_text.into());
 
+    state.can_export_subject = view
+        .actor
+        .as_ref()
+        .is_some_and(workspace::catalog::can_export_subject);
     if let Some(actor) = &view.actor {
         let visible = workspace::catalog::visible_sections(actor);
         if visible != state.visible_sections {
@@ -1099,15 +1142,7 @@ fn present(window: &RecorderWindow, view: View, update: Update, state: &mut UiSt
         window.set_workspace_fields(ModelRc::new(VecModel::default()));
         window.set_workspace_configured(false);
         window.set_workspace_confirmation("".into());
-        window.set_workspace_result_title("".into());
-        window.set_workspace_result_text("".into());
-        window.set_workspace_result_extension("".into());
-        window.set_workspace_result_exportable(false);
-        window.set_workspace_result_monospace(false);
-        window.set_dashboard_metrics(ModelRc::new(VecModel::default()));
-        window.set_dashboard_warnings(ModelRc::new(VecModel::default()));
-        window.set_workspace_confirming(false);
-        window.set_workspace_export_path("".into());
+        invalidate_workspace_result(window);
     }
     if view.jump_to_offering {
         sync_visible_section_index(window, state, 0);
@@ -1126,7 +1161,7 @@ fn present(window: &RecorderWindow, view: View, update: Update, state: &mut UiSt
             sync_visible_section_index(window, state, form.section);
             window.set_workspace_action(form.operation);
             window.set_workspace_actions(labels(
-                workspace::catalog::action_names(form.section)
+                workspace::catalog::action_names(form.section, state.can_export_subject)
                     .into_iter()
                     .map(str::to_owned),
             ));
@@ -1323,12 +1358,16 @@ fn present(window: &RecorderWindow, view: View, update: Update, state: &mut UiSt
         .attendance()
         .map_or_else(String::new, |count| count.to_string());
     state.saved_attendance = saved_att.clone();
-    if changed || view.jump_to_offering || matches!(update, Update::Attendance | Update::Refresh) {
+    let reload = changed
+        || view.jump_to_offering
+        || !offering.can_edit()
+        || matches!(update, Update::Refresh | Update::Signing);
+    if reload || matches!(update, Update::Attendance) {
         window.set_attendance(saved_att.into());
         window.set_attendance_dirty(false);
     }
     state.saved_cash = offering.cash_denominations().clone();
-    if changed || view.jump_to_offering || matches!(update, Update::Cash | Update::Refresh) {
+    if reload || matches!(update, Update::Cash) {
         window.set_count_values(count_model(offering.cash_denominations()));
         window.set_count_preview(offering.cash_total().display().into());
         window.set_cash_dirty(false);

@@ -15,30 +15,19 @@ pub struct AppState {
     /// future maintenance command (vacuum, integrity re-check) need a path to
     /// the live store without re-opening the database.
     pub store: Mutex<&'static offering_infrastructure::SqliteStore>,
-    /// Set while a backup restore is in progress. In-flight requests that
-    /// touch the database should bail out rather than race the pool swap.
-    pub restoring: Mutex<bool>,
+    /// Hold a read guard for each complete database operation. A restore takes
+    /// the write guard, waiting for in-flight commands including audit writes.
+    pub operations: tokio::sync::RwLock<()>,
 }
 
-/// Resolve the currently authenticated user.
-///
-/// The session stores the user captured at login, but authorisation must not
-/// trust that snapshot indefinitely: this re-fetches the user from the database
-/// on every call so a role change or deactivation takes effect immediately (a
-/// deactivated admin must not keep old privileges until an explicit logout).
-///
-/// This is a local single-user desktop app, so the in-app session has no idle
-/// timeout by design; the trust boundary is the OS user, not the session.
-/// Resolve the currently authenticated user WITHOUT consulting the
-/// `restoring` flag (plan Phase 1.2).
-///
-/// `restore_backup` is the command that raises the flag, so it cannot go
-/// through [`actor`]/`with_actor!` (which reject everything while a restore
-/// is in flight). This shared helper still performs the full
-/// session→re-fetch→`is_active` check and reports failures as
-/// [`AppError::Unauthorized`] — never as plain strings, which would miscarry
-/// as `validation` at the IPC boundary.
-pub(crate) async fn actor_unchecked_restore_flag(state: &AppState) -> AppResult<User> {
+fn operation(state: &AppState) -> AppResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+    state.operations.try_read().map_err(|_| {
+        AppError::Unavailable("a backup restore is in progress, please retry shortly".into())
+    })
+}
+
+/// Re-fetch the current actor under either a command or exclusive restore guard.
+async fn session_actor(state: &AppState) -> AppResult<User> {
     let id = state
         .session
         .lock()
@@ -58,20 +47,9 @@ pub(crate) async fn actor_unchecked_restore_flag(state: &AppState) -> AppResult<
     Ok(user)
 }
 
-async fn actor(state: &AppState) -> AppResult<User> {
-    if *state
-        .restoring
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        // Phase 5.4: a restore in flight is a transient service state, not an
-        // auth failure — report it as `unavailable` (retry shortly) so the UI
-        // shows a "busy, try again" state instead of logging the user out.
-        return Err(AppError::Unavailable(
-            "a backup restore is in progress; please retry shortly".into(),
-        ));
-    }
-    actor_unchecked_restore_flag(state).await
+async fn actor(state: &AppState) -> AppResult<(tokio::sync::RwLockReadGuard<'_, ()>, User)> {
+    let guard = operation(state)?;
+    Ok((guard, session_actor(state).await?))
 }
 
 /// Grab the authenticated actor, mapping auth errors to the IPC error shape.

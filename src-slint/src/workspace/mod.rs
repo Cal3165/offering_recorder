@@ -312,6 +312,11 @@ pub async fn configure(
 ) -> AppResult<Form> {
     let operation =
         catalog::operation(section, index).ok_or_else(|| validation("Choose an action."))?;
+    if operation.id == "donor_export" && !catalog::can_export_subject(actor) {
+        return Err(offering_application::error::unauthorized(
+            "export donor personal data",
+        ));
+    }
     let mut input = Input(fields.unwrap_or_else(|| form_defaults(operation)));
 
     if changed == "donor" {
@@ -696,22 +701,32 @@ async fn options(
             .filter(|row| match operation_id {
                 "claim_prepare" => row.status == GasdsClaimStatus::Draft,
                 "claim_submit" => row.status == GasdsClaimStatus::Prepared,
-                "claim_approve" | "claim_reject" => row.status == GasdsClaimStatus::InReview,
+                "claim_approve" => row.status == GasdsClaimStatus::InReview,
+                "claim_reject" => matches!(
+                    row.status,
+                    GasdsClaimStatus::Draft
+                        | GasdsClaimStatus::Prepared
+                        | GasdsClaimStatus::InReview
+                ),
                 _ => true,
             })
             .map(|row| {
                 (
                     row.id.to_string(),
                     format!(
-                        "{} · {} · {}",
-                        row.tax_year, row.status, row.claimable_amount
+                        "{} · {} · {} · {}",
+                        row.tax_year,
+                        row.status,
+                        row.claimable_amount,
+                        row.community_building_id
+                            .map_or_else(|| row.method.to_string(), |id| format!("Building {id}"))
                     ),
                 )
             })
             .collect(),
         Source::Backups => services
             .backups
-            .list_backups(actor)
+            .restore_choices(actor)
             .await?
             .into_iter()
             .map(|row| {

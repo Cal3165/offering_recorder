@@ -50,6 +50,15 @@ pub trait ReportRepository: Send + Sync {
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
+    async fn gasds_report(
+        &self,
+        start: chrono::NaiveDate,
+        end: chrono::NaiveDate,
+    ) -> RepoResult<Vec<GasdsReportEntry>>;
+
+    /// # Errors
+    ///
+    /// Implementations return [`RepoError`] on storage failure.
     async fn gdpr_report(&self, donor_id: Uuid) -> RepoResult<GdprReport>;
 }
 

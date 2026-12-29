@@ -6,12 +6,9 @@ use offering_application::{
     permissions::{can_backup, can_manage_migration, can_restore, can_run_claim_reports},
     services::Services,
 };
-use offering_domain::{
-    entities::{
-        amendment::AmendmentChange, declaration_amendment::DeclarationChange,
-        offering::OfferingStatus, role::RoleSet, user::User,
-    },
-    gasds::GasdsConfig,
+use offering_domain::entities::{
+    amendment::AmendmentChange, declaration_amendment::DeclarationChange, offering::OfferingStatus,
+    role::RoleSet, user::User,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -68,11 +65,9 @@ pub async fn run(
         "offering_report" => report!(services
             .offerings
             .offering_report(actor, input.id("offering")?)),
-        "offering_gasds" => report!(services.offerings.gasds_for_offering(
-            actor,
-            input.id("offering")?,
-            &GasdsConfig::default()
-        )),
+        "offering_gasds" => report!(services
+            .offerings
+            .gasds_for_offering(actor, input.id("offering")?)),
         "open_offering" => {
             let id = input.id("offering")?;
             services
@@ -230,10 +225,11 @@ pub async fn run(
             if csv.len() as u64 > LIMIT {
                 return Err(validation("The CSV exceeds the 5 MiB limit."));
             }
-            report!(services.migration.import_donors_csv(
+            report!(services.migration.import_csv_rows(
                 actor,
                 &csv,
-                input.optional("basis").map(str::parse).transpose()?
+                input.optional("basis").map(str::parse).transpose()?,
+                input.optional_count("confirm_row", "CSV row")?
             ))
         }
         "declarations" => {
@@ -334,11 +330,16 @@ pub async fn run(
             "Deposit deleted."
         ),
         "claims" => report!(services.gasds_claims.list_claims(actor, None)),
-        "claim_readiness" => report!(services.gasds_claims.claim_readiness(actor, input.year()?)),
-        "claim_new" => report!(services.gasds_claims.prepare_claim(
+        "claim_readiness" => report!(services.gasds_claims.claim_readiness_for_building(
             actor,
             input.year()?,
-            input.choice("method")?
+            input.optional_id("building")?
+        )),
+        "claim_new" => report!(services.gasds_claims.prepare_claim_for_building(
+            actor,
+            input.year()?,
+            input.choice("method")?,
+            input.optional_id("building")?
         )),
         "claim_prepare" => report!(services.gasds_claims.prepare(actor, input.id("claim")?)),
         "claim_submit" => report!(services
@@ -509,17 +510,9 @@ fn data_folder(path: &Path) -> AppResult<&Path> {
 }
 
 fn backup_path(database: &Path, input: &Input) -> AppResult<std::path::PathBuf> {
-    let folder = data_folder(database)?
-        .join("backups")
-        .canonicalize()
-        .map_err(|_| validation("The backup folder is unavailable."))?;
-    let file = Path::new(input.required("backup", "a backup")?)
-        .canonicalize()
-        .map_err(|_| validation("The selected backup file is unavailable."))?;
-    if !file.starts_with(folder) || !file.is_file() {
-        return Err(validation("Choose a file in the Slint backup folder."));
-    }
-    Ok(file)
+    let candidate = Path::new(input.required("backup", "a backup")?);
+    offering_infrastructure::backup::resolve_restore_path(data_folder(database)?, candidate)
+        .map_err(|_| validation("Choose an existing backup or a pre-restore safety copy."))
 }
 
 async fn overview(services: &Services<'_>, actor: &User, title: &str) -> AppResult<Outcome> {

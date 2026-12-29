@@ -68,14 +68,7 @@ impl<'a> Services<'a> {
             users,
             auth: AuthService::new(users, hasher, audit),
             meetings: MeetingService::new(meetings, audit),
-            offerings: OfferingService::new(
-                offerings,
-                meetings,
-                gift_aid,
-                amendments,
-                gasds_claims,
-                audit,
-            ),
+            offerings: OfferingService::new(offerings, meetings, gift_aid, amendments, audit),
             amendments: AmendmentService::new(amendments, offerings, deposits, audit),
             donors: donor_service.clone(),
             gift_aid: GiftAidService::new(
@@ -98,10 +91,8 @@ impl<'a> Services<'a> {
             ),
             community_buildings: CommunityBuildingService::new(community_buildings, audit),
             banking: BankingService::new(deposits, offerings, meetings, amendments, audit),
-            reports: ReportService::new(
-                reports, offerings, meetings, gift_aid, deposits, amendments, audit,
-            ),
-            retention: RetentionService::new(offerings, gift_aid, gasds_claims, deposits, audit),
+            reports: ReportService::new(reports, deposits, audit),
+            retention: RetentionService::new(donations, gift_aid, gasds_claims, deposits, audit),
             backups: BackupService::new(backups, backup_storage, audit),
             audit: AuditLog::new(audit),
             migration: MigrationService::new(donor_service),

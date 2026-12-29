@@ -168,7 +168,7 @@ impl TaxTreatment {
         declarations: &[GiftAidDeclaration],
         date: DateTime<Utc>,
     ) -> bool {
-        Self::covered_by_gift_aid_declaration_inner(donation, declarations, date, false)
+        Self::covering_declaration(donation, declarations, date, false).is_some()
     }
 
     /// Claimable under Gift Aid: covered AND the covering declaration carries
@@ -180,25 +180,35 @@ impl TaxTreatment {
         declarations: &[GiftAidDeclaration],
         date: DateTime<Utc>,
     ) -> bool {
-        Self::covered_by_gift_aid_declaration_inner(donation, declarations, date, true)
+        Self::claim_declaration(donation, declarations, date).is_some()
     }
 
-    fn covered_by_gift_aid_declaration_inner(
+    /// The exact declaration snapshot for the schedule and matching basis.
+    /// A newer incomplete declaration must not mask an older qualifying one.
+    #[must_use]
+    pub fn claim_declaration<'a>(
         donation: &Donation,
-        declarations: &[GiftAidDeclaration],
+        declarations: &'a [GiftAidDeclaration],
+        date: DateTime<Utc>,
+    ) -> Option<&'a GiftAidDeclaration> {
+        Self::covering_declaration(donation, declarations, date, true)
+    }
+
+    fn covering_declaration<'a>(
+        donation: &Donation,
+        declarations: &'a [GiftAidDeclaration],
         date: DateTime<Utc>,
         require_complete: bool,
-    ) -> bool {
-        let Some(donor_id) = donation.donor_id else {
-            return false;
-        };
+    ) -> Option<&'a GiftAidDeclaration> {
+        let donor_id = donation.donor_id?;
         // Donation-aware coverage (plan Phase 4.3): a Single declaration
         // covers only its linked gift, never a same-window sibling.
         declarations
             .iter()
             .filter(|d| d.donor_id == donor_id)
             .filter(|d| !require_complete || d.is_complete_for_claim())
-            .any(|d| d.covers_donation(date, donation.id))
+            .filter(|d| d.covers_donation(date, donation.id))
+            .max_by_key(|d| d.version)
     }
 
     fn gasds_eligible(
@@ -409,7 +419,11 @@ impl GasdsCalculator {
         Ok(result)
     }
 
-    fn evaluate_donation(
+    /// Evaluate a single collection-date gift before matching and annual caps.
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the denomination totals overflow.
+    pub fn evaluate_donation(
         donation: &Donation,
         declarations: &[GiftAidDeclaration],
     ) -> DomainResult<DonationEvaluation> {

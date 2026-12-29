@@ -50,8 +50,9 @@
   let meetingId = $state<string | null>(null);
   let loading = $state(true);
   let offerings = $state<Offering[]>([]);
-  let offeringId = $state<string | null>(null);
   let offering = $state<Offering | null>(null);
+  // Every action targets the record currently shown, even after a partial create.
+  const offeringId = $derived(offering?.id ?? null);
   let amendments = $state<Amendment[]>([]);
   let gasds = $state<GasdsResult | null>(null);
   let donors = $state<Donor[]>([]);
@@ -101,7 +102,7 @@
   });
 
   function beforeUnload(e: BeforeUnloadEvent) {
-    if (denomDirty) {
+    if (pendingCash || saving) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -111,23 +112,16 @@
     loading = true;
     error = "";
     try {
-      meetings = await listMeetings();
-      if (meetings.length > 0) {
-        meetingId = meetings[0].id;
-        await loadOfferings();
-      }
-      if (focusMeetingId && meetings.some((m) => m.id === focusMeetingId)) {
-        meetingId = focusMeetingId;
-        await loadOfferings();
-      }
-      if (focusId) {
-        const o = await getOffering(focusId);
-        if (o) {
-          meetingId = o.meeting_id;
-          await loadOfferings();
-          offeringId = o.id;
-          await selectOffering();
-        }
+      meetings = await listMeetings().catch((e) => {
+        if (!focusId) throw e;
+        return [];
+      });
+      const focused = focusId ? await getOffering(focusId) : null;
+      const preferred = meetings.find((m) => m.id === focusMeetingId) ?? meetings[0];
+      if (focused) {
+        await loadOfferings(focused.meeting_id, focused);
+      } else if (preferred) {
+        await loadOfferings(preferred.id);
       }
     } catch (e) {
       error = String(e);
@@ -151,64 +145,54 @@
     }
   }
 
-  /** Stale-response guard: requests bump the generation; results are
-   *  discarded when superseded by a newer selection (review R13). */
-  let meetingsSeq = 0;
   let offeringSeq = 0;
 
-  async function loadOfferings() {
-    const req = ++meetingsSeq;
-    if (!meetingId) return;
-    try {
-      const rows = await listOfferings(meetingId);
-      if (req !== meetingsSeq) return;
-      offerings = rows;
-      offeringId = rows.length > 0 ? rows[rows.length - 1].id : null;
-      await selectOffering();
-    } catch (e) {
-      if (req !== meetingsSeq) return;
-      error = String(e);
-    }
-  }
-
-  async function pickMeeting(id: string) {
+  async function loadOfferings(id: string, focused?: Offering) {
+    const rows = await listOfferings(id);
     meetingId = id;
-    error = "";
-    try {
-      await loadOfferings();
-    } catch (e) {
-      error = String(e);
-    }
+    offerings = rows;
+    await selectOffering(focused?.id ?? rows.at(-1)?.id ?? null, focused);
   }
 
-  async function pickOffering(id: string) {
-    offeringId = id;
-    error = "";
-    try {
-      await selectOffering();
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
-  async function newMeeting() {
+  // Serialize selection changes with each other and the last edit in a draft.
+  async function changeSelection(change: () => Promise<void>) {
+    if (loading) return;
+    loading = true;
     error = "";
     ok = "";
     try {
-      const m = await createMeeting(mName.trim(), mDay, mTime.trim(), null);
-      meetings = await listMeetings();
-      meetingId = m.id;
-      await loadOfferings();
-      meetingOpen = false;
-      mName = "";
+      if (await flushCash()) await change();
     } catch (e) {
       error = String(e);
+    } finally {
+      loading = false;
     }
   }
 
-  async function selectOffering() {
+  function pickMeeting(select: HTMLSelectElement) {
+    const id = select.value;
+    select.value = meetingId ?? "";
+    return changeSelection(() => loadOfferings(id));
+  }
+
+  function pickOffering(select: HTMLSelectElement) {
+    const id = select.value;
+    select.value = offeringId ?? "";
+    return changeSelection(() => selectOffering(id));
+  }
+
+  function newMeeting() {
+    return changeSelection(async () => {
+      const m = await createMeeting(mName.trim(), mDay, mTime.trim(), null);
+      meetings = await listMeetings();
+      await loadOfferings(m.id);
+    });
+  }
+
+  async function selectOffering(id: string | null, initial?: Offering) {
     const req = ++offeringSeq;
     offering = null;
+    reviewOpen = false;
     issues = [];
     gasds = null;
     amendments = [];
@@ -229,9 +213,9 @@
     removeReason = "";
     error = "";
     ok = "";
-    if (!offeringId) return;
+    if (!id) return;
     try {
-      const loaded = await getOffering(offeringId);
+      const loaded = initial ?? await getOffering(id);
       if (req !== offeringSeq) return;
       offering = loaded;
       if (offering) {
@@ -264,6 +248,13 @@
       ]);
       if (req !== offeringSeq) return;
       offering = o;
+      if (o) {
+        offerings = offerings.map((row) => row.id === o.id ? o : row);
+        if (o.status !== "Draft") {
+          counts = { ...o.cash_denominations.counts };
+          attendance = o.attendance ?? null;
+        }
+      }
       amendments = a;
       issues = i;
       gasds = g;
@@ -292,18 +283,22 @@
     report = null;
   }
 
+  function validAttendance(value: number | null): value is number {
+    return value !== null && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+  }
+
   async function saveAttendance() {
     if (!offering || offering.status !== "Draft" || !canRecord) return;
-    const n = Number(attendance);
-    if (attendance === null || attendance === undefined || (typeof attendance === "string" && (attendance as string).trim() === "") || !Number.isFinite(n) || n < 0) {
-      error = "Enter a valid attendance.";
+    if (!validAttendance(attendance)) {
+      error = "Enter attendance as a whole number from 0 to 4294967295.";
       return;
     }
+    const id = offering.id;
     try {
-      await setAttendance(offeringId!, n);
-      await refresh();
+      await setAttendance(id, attendance);
+      if (offeringId === id) await refresh();
     } catch (e) {
-      error = String(e);
+      if (offeringId === id) error = String(e);
     }
   }
 
@@ -312,17 +307,14 @@
   let denomPaste = $state("");
   let denomHelp = $state(false);
 
-  async function saveCash() {
-    if (!offering || offering.status !== "Draft" || !canRecord) return;
-    if (denomTimer) clearTimeout(denomTimer);
-    await dispatchCashSave();
-  }
-
   async function handleDonationSubmit(input: AddDonationInput): Promise<boolean> {
     error = "";
     ok = "";
+    if (!offering || loading || !canRecord || offering.status !== "Draft") return false;
+    const id = offering.id;
     try {
-      await addDonation(offeringId!, input);
+      await addDonation(id, input);
+      if (offeringId !== id) return true;
       ok = `Added ${fmtPence(input.amount_pence)}${input.classification === "Named" && input.donor_id ? ` — ${donorName(input.donor_id)}` : ""}`;
       await refresh();
       return true;
@@ -380,34 +372,39 @@
     startOpen = true;
   }
   async function startCollection() {
-    error = "";
-    ok = "";
-    if (!meetingId) return;
-    const n = Number(startAttendance);
-    if (startAttendance === null || startAttendance === undefined || (typeof startAttendance === "string" && (startAttendance as string).trim() === "") || !Number.isFinite(n) || n < 0) {
-      error = "Enter a valid attendance.";
+    const meeting = meetingId;
+    const n = startAttendance;
+    if (!meeting) return;
+    if (!validAttendance(n)) {
+      error = "Enter attendance as a whole number from 0 to 4294967295.";
       return;
     }
-    try {
-      // Persisted description: locale-independent (toLocaleDateString output
-      // would freeze one client's locale into stored data).
+    await changeSelection(async () => {
       const desc = `${localYmd(new Date())} collection`;
-      const o = await createOffering(meetingId, desc);
-      offeringId = o.id;
-      if (n > 0) await setAttendance(o.id, n);
-      startOpen = false;
-      await loadOfferings();
-      ok = `Offering ${o.offering_number} started.`;
-      await tick(() => document.getElementById("offering-attendance")?.focus());
-    } catch (e) {
-      error = String(e);
-    }
+      let created = await createOffering(meeting, desc);
+      let failure = "";
+      try {
+        created = await setAttendance(created.id, n);
+      } catch (e) {
+        failure = `Offering ${created.offering_number} was created but attendance was not saved. Enter it below. ${e}`;
+      }
+      offerings = [...offerings, created];
+      await selectOffering(created.id, created);
+      if (failure) error = failure;
+      else ok = `Offering ${created.offering_number} started.`;
+    });
+    if (!startOpen) await tick(() => document.getElementById("offering-attendance")?.focus());
   }
   function tick(fn: () => void) {
     return new Promise<void>((resolve) => setTimeout(() => { fn(); resolve(); }, 50));
   }
 
-  function openReview(action: "counter" | "checker" | "lock") {
+  async function openReview(action: "counter" | "checker" | "lock") {
+    if (!await flushPending() || !offering) return;
+    if (attendance !== offering.attendance) {
+      error = "Save the attendance before signing.";
+      return;
+    }
     reviewAction = action;
     reviewConfirmed = false;
     reviewGuest = false;
@@ -451,54 +448,59 @@
     if (e.key === "Enter") {
       e.preventDefault();
       if (idx === DENOMINATIONS.length - 1) {
-        saveCash();
+        void flushCash();
       } else {
         document.getElementById(`denom-${idx + 1}`)?.focus();
       }
     }
   }
   let denomTimer: ReturnType<typeof setTimeout> | null = null;
-  let denomDirty = false;
+  let pendingCash = $state.raw<{ id: string; counts: typeof counts } | null>(null);
   let saving = $state(false);
-  let saveQueued = false;
+  let cashSave: Promise<boolean> | null = null;
+
   function markDenomsDirty() {
     if (!offering || offering.status !== "Draft" || !canRecord) return;
-    denomDirty = true;
+    pendingCash = { id: offering.id, counts: { ...counts } };
     if (denomTimer) clearTimeout(denomTimer);
-    denomTimer = setTimeout(autosaveCash, 600);
+    denomTimer = setTimeout(flushCash, 600);
   }
-  async function autosaveCash() {
-    await dispatchCashSave();
-  }
-  /**
-   * Single-flight denomination save (review R12). While a save is in
-   * flight, further requests queue exactly one follow-up instead of being
-   * dropped or racing the in-flight request; the dirty flag is cleared only
-   * when a save's payload snapshot is taken, so edits made during the await
-   * are re-sent by the queued run.
-   */
-  async function dispatchCashSave() {
-    if (!offering || offering.status !== "Draft" || !canRecord) return;
-    if (saving) {
-      denomDirty = true;
-      saveQueued = true;
-      return;
-    }
+
+  // A newer edit replaces only the queued snapshot. Keep failed saves for
+  // retry and leave the original draft selected until all saves succeed.
+  async function drainCash() {
     saving = true;
-    denomDirty = false;
     try {
-      await setCashDenominations(offeringId!, { counts });
-      await refresh();
+      while (pendingCash) {
+        const snapshot = pendingCash;
+        await setCashDenominations(snapshot.id, { counts: snapshot.counts });
+        if (pendingCash === snapshot) pendingCash = null;
+        if (offeringId === snapshot.id) await refresh();
+      }
+      return true;
     } catch (e) {
-      error = String(e);
+      error = `Cash was not saved. Retry before leaving this draft. ${e}`;
+      return false;
     } finally {
       saving = false;
-    }
-    if (saveQueued) {
-      saveQueued = false;
-      await dispatchCashSave();
+      cashSave = null;
     }
   }
+
+  function flushCash(): Promise<boolean> {
+    if (denomTimer) clearTimeout(denomTimer);
+    denomTimer = null;
+    if (cashSave) return cashSave;
+    if (!pendingCash) return Promise.resolve(true);
+    cashSave = drainCash();
+    return cashSave;
+  }
+
+  export async function flushPending() {
+    if (loading) return false;
+    return flushCash();
+  }
+
   function applyDenomPaste() {
     if (!offering || offering.status !== "Draft" || !canRecord) return;
     const text = denomPaste.trim();
@@ -641,13 +643,16 @@
   const blockingIssues = $derived(issues.filter((i) => i.blocking));
 </script>
 
-<div>
+<div inert={loading}>
   <div class="card">
     <h1>Offering Entry</h1>
     <div class="row">
       <div class="field">
         <label for="offering-meeting">Meeting</label>
-        <select id="offering-meeting" value={meetingId ?? ""} onchange={(e) => pickMeeting(e.currentTarget.value)}>
+        <select id="offering-meeting" value={meetingId ?? ""} onchange={(e) => pickMeeting(e.currentTarget)}>
+          {#if meetingId && !meetings.some((m) => m.id === meetingId)}
+            <option value={meetingId}>Meeting details unavailable</option>
+          {/if}
           {#each meetings as m (m.id)}
             <option value={m.id}>{m.name} ({m.time_of_day})</option>
           {/each}
@@ -655,7 +660,7 @@
       </div>
       <div class="field">
         <label for="offering-select">Offering</label>
-        <select id="offering-select" value={offeringId ?? ""} onchange={(e) => pickOffering(e.currentTarget.value)}>
+        <select id="offering-select" value={offeringId ?? ""} onchange={(e) => pickOffering(e.currentTarget)}>
           {#each offerings as o (o.id)}
             <option value={o.id}>{o.offering_number} — {fmtPence((o.donations ?? []).reduce((s, d) => s + d.amount.pence, 0))}</option>
           {/each}
@@ -768,6 +773,7 @@
           <label for="offering-attendance">Attendance</label>
           <input
             id="offering-attendance"
+            readonly={!canRecord || offering.status !== 'Draft'}
             type="number"
             value={attendance ?? ""}
             oninput={(e) => (attendance = e.currentTarget.value === "" ? NaN : Number(e.currentTarget.value))}
@@ -799,14 +805,14 @@
           </div>
         </div>
       {/if}
-      <DenominationGrid bind:counts showQuick showIds onChange={markDenomsDirty} onKeydown={(e, i) => denomKeydown(e, i)} />
+      <DenominationGrid bind:counts readonly={!canRecord || offering.status !== 'Draft'} showQuick={canRecord && offering.status === 'Draft'} showIds onChange={markDenomsDirty} onKeydown={(e, i) => denomKeydown(e, i)} />
       {#if denomHelp}
         <p class="hint-block">This is the physical count of cash in the collection box. As you record cash donations, the banner above compares them against this total. If they differ, we'll flag it so the two counters can agree before signing.</p>
       {/if}
       <div class="row">
         <span class="total">Cash counted: {fmtPence(denomTotal)}</span>
         {#if canRecord && offering.status === 'Draft'}
-          <span class="muted" style="font-size:0.8rem;">{saving ? "Saving…" : "Auto-saved"}</span>
+          <span class="muted" style="font-size:0.8rem;">{saving ? "Saving…" : pendingCash ? "Unsaved" : "Auto-saved"}</span>
         {/if}
       </div>
     </div>

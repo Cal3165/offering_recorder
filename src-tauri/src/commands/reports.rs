@@ -13,14 +13,14 @@ use offering_persistence::{
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bookkeeping_report(
     state: State<'_, AppState>,
     start: NaiveDate,
     end: NaiveDate,
     meeting_id: Option<String>,
 ) -> Result<Vec<BookkeepingEntry>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let meeting_id = meeting_id.map(|s| parse_uuid(&s)).transpose()?;
     state
         .services
@@ -33,13 +33,13 @@ pub async fn bookkeeping_report(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn donor_report(
     state: State<'_, AppState>,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<DonorReportEntry>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .reports
@@ -51,12 +51,12 @@ pub async fn donor_report(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn gift_aid_report(
     state: State<'_, AppState>,
     tax_year: TaxYear,
 ) -> Result<Vec<GiftAidReportEntry>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .reports
@@ -70,12 +70,12 @@ pub async fn gift_aid_report(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn gift_aid_readiness(
     state: State<'_, AppState>,
     tax_year: TaxYear,
 ) -> Result<offering_application::reports::GiftAidReadiness, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .reports
@@ -87,13 +87,13 @@ pub async fn gift_aid_readiness(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn gasds_report(
     state: State<'_, AppState>,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<GasdsReportEntry>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .reports
@@ -105,12 +105,12 @@ pub async fn gasds_report(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn gdpr_report(
     state: State<'_, AppState>,
     donor_id: String,
 ) -> Result<GdprReport, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     let id = parse_uuid(&donor_id)?;
     state
         .services
@@ -123,13 +123,13 @@ pub async fn gdpr_report(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn deposit_report(
     state: State<'_, AppState>,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<offering_domain::entities::BankDeposit>, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .reports
@@ -141,9 +141,9 @@ pub async fn deposit_report(
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn retention_report(state: State<'_, AppState>) -> Result<RetentionReport, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .retention
@@ -155,13 +155,13 @@ pub async fn retention_report(state: State<'_, AppState>) -> Result<RetentionRep
 /// # Errors
 ///
 /// Returns a user-facing error string if authentication fails, validation rejects the input, or the service call fails.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn export_iif(
     state: State<'_, AppState>,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<String, AppErrorDto> {
-    let actor = with_actor!(state);
+    let (_operation, actor) = with_actor!(state);
     state
         .services
         .reports

@@ -103,7 +103,16 @@ async fn load_items_batch(
 
 #[async_trait]
 impl BankDepositRepository for SqliteBankDepositRepository {
-    async fn create(&self, deposit: BankDeposit) -> RepoResult<BankDeposit> {
+    async fn create(
+        &self,
+        deposit: BankDeposit,
+        expected_approvals: &[usize],
+    ) -> RepoResult<BankDeposit> {
+        if expected_approvals.len() != deposit.items.len() {
+            return Err(RepoError::InvalidData(
+                "Missing validated offering revision".into(),
+            ));
+        }
         let mut tx = self.pool.get().begin().await.map_err(map_db_err)?;
         sqlx::query(
             "INSERT INTO bank_deposits (id, deposit_date, banker_id, actual_cash_pence, actual_cheques_pence, actual_other_pence, actuals_recorded, reference, created_at, updated_at)
@@ -123,7 +132,18 @@ impl BankDepositRepository for SqliteBankDepositRepository {
         .await
         .map_err(map_db_err)?;
 
-        for item in &deposit.items {
+        // The header insert has acquired the SQLite write lock. No approval
+        // can now slip between this check and the deposit commit.
+        for (item, &expected) in deposit.items.iter().zip(expected_approvals) {
+            let approvals: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM amendments WHERE offering_id = ? AND approval_seq IS NOT NULL",
+            ).bind(item.offering_id).fetch_one(&mut *tx).await.map_err(map_db_err)?;
+            if usize::try_from(approvals) != Ok(expected) {
+                return Err(RepoError::InvalidData(
+                    "An offering changed during banking. Review its updated totals and try again."
+                        .into(),
+                ));
+            }
             sqlx::query(
                 "INSERT INTO bank_deposit_items (offering_id, deposit_id, cash_amount_pence, cheque_amount_pence, other_amount_pence, donor_count, donation_count)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -263,15 +283,27 @@ impl BankDepositRepository for SqliteBankDepositRepository {
         Ok(deposit)
     }
 
-    async fn delete(&self, id: Uuid) -> RepoResult<()> {
-        // Phase 4.4: deleting a deposit that is not there is NotFound, not a
-        // silent no-op.
-        let result = sqlx::query("DELETE FROM bank_deposits WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool.get())
-            .await
-            .map_err(map_db_err)?;
-        if result.rows_affected() == 0 {
+    async fn delete(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<()> {
+        // A concurrent approval, reconciliation or edit invalidates the deletion.
+        let mut conn = self.pool.get().acquire().await.map_err(map_db_err)?;
+        let result = sqlx::query(
+            "DELETE FROM bank_deposits WHERE id = ? AND updated_at = ? AND actuals_recorded = 0",
+        )
+        .bind(id)
+        .bind(expected_updated_at)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_db_err)?;
+        if result.rows_affected() != 1 {
+            if super::row_exists(&mut conn, "SELECT 1 FROM bank_deposits WHERE id = ?", id).await? {
+                return Err(RepoError::Conflict(
+                    "Record changed or is protected. Reload before deleting.".into(),
+                ));
+            }
             return Err(RepoError::NotFound);
         }
         Ok(())
@@ -345,10 +377,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outdated_approval_count_rolls_back_the_entire_deposit() {
+        let (repo, offering_id, banker_id, _) = setup().await;
+        let deposit = deposit_with_other(offering_id, banker_id, 100);
+        let result = repo.create(deposit, &[1]).await;
+        assert!(matches!(result, Err(RepoError::InvalidData(_))));
+        assert!(repo.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn update_preserves_item_other_amount() {
         let (repo, offering_id, banker_id, _) = setup().await;
         let created = repo
-            .create(deposit_with_other(offering_id, banker_id, 1500))
+            .create(deposit_with_other(offering_id, banker_id, 1500), &[0])
             .await
             .unwrap();
 
@@ -376,7 +417,7 @@ mod tests {
         // matching the offering/amendment guards.
         let (repo, offering_id, banker_id, _) = setup().await;
         let created = repo
-            .create(deposit_with_other(offering_id, banker_id, 1500))
+            .create(deposit_with_other(offering_id, banker_id, 1500), &[0])
             .await
             .unwrap();
 
@@ -401,7 +442,7 @@ mod tests {
     async fn create_roundtrips_all_item_amounts() {
         let (repo, offering_id, banker_id, _) = setup().await;
         let created = repo
-            .create(deposit_with_other(offering_id, banker_id, 1234))
+            .create(deposit_with_other(offering_id, banker_id, 1234), &[0])
             .await
             .unwrap();
         let loaded = repo.get(created.id).await.unwrap().unwrap();
@@ -416,11 +457,11 @@ mod tests {
         // Phase 4.3: the `offering_id` PK keeps the single-deposit invariant;
         // the violation names the business reason instead of leaking SQL text.
         let (repo, offering_id, banker_id, _) = setup().await;
-        repo.create(deposit_with_other(offering_id, banker_id, 0))
+        repo.create(deposit_with_other(offering_id, banker_id, 0), &[0])
             .await
             .unwrap();
         let err = repo
-            .create(deposit_with_other(offering_id, banker_id, 0))
+            .create(deposit_with_other(offering_id, banker_id, 0), &[0])
             .await
             .unwrap_err();
         match err {
@@ -437,7 +478,7 @@ mod tests {
         // Phase 4.4: re-assigning the deposit must survive the round trip.
         let (repo, offering_id, banker_id, pool) = setup().await;
         let created = repo
-            .create(deposit_with_other(offering_id, banker_id, 0))
+            .create(deposit_with_other(offering_id, banker_id, 0), &[0])
             .await
             .unwrap();
 
@@ -462,7 +503,7 @@ mod tests {
         // Phase 4.4: deleting what is not there is NotFound, not a silent
         // no-op.
         let (repo, _, _, _) = setup().await;
-        let err = repo.delete(Uuid::new_v4()).await.unwrap_err();
+        let err = repo.delete(Uuid::new_v4(), Utc::now()).await.unwrap_err();
         assert!(
             matches!(err, offering_persistence::RepoError::NotFound),
             "expected NotFound, got {err:?}"

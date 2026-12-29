@@ -10,7 +10,13 @@ pub trait GasdsClaimRepository: Send + Sync {
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
-    async fn create(&self, claim: GasdsClaim) -> RepoResult<GasdsClaim>;
+    async fn evidence_revision(&self) -> RepoResult<i64>;
+    /// Reserve this allocation only if no other claim or supporting record
+    /// has changed since the caller began calculating eligibility.
+    /// # Errors
+    ///
+    /// Returns a conflict for stale evidence or an error on storage failure.
+    async fn create(&self, claim: GasdsClaim, evidence_revision: i64) -> RepoResult<GasdsClaim>;
     /// # Errors
     ///
     /// Implementations return [`RepoError`] on storage failure.
@@ -39,6 +45,7 @@ pub trait GasdsClaimRepository: Send + Sync {
         &self,
         claim: GasdsClaim,
         expected_updated_at: chrono::DateTime<chrono::Utc>,
+        evidence_revision: i64,
     ) -> RepoResult<GasdsClaim>;
     /// # Errors
     ///

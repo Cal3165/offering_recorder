@@ -71,7 +71,7 @@ pub fn run() {
                 services,
                 session: Mutex::new(None),
                 store: Mutex::new(store_ref),
-                restoring: Mutex::new(false),
+                operations: tokio::sync::RwLock::new(()),
             });
             Ok(())
         })
@@ -504,7 +504,7 @@ mod tests {
     /// Extract `command -> param names` from `src-tauri/src/commands/*.rs`.
     /// Skips the injected `state: State<..>` / `app: AppHandle` parameters;
     /// every other parameter must arrive under its exact Rust identifier
-    /// (Tauri matches invoke args by exact key, with no case conversion).
+    /// because the command explicitly opts in to `snake_case` keys.
     fn extract_rust_commands(commands_dir: &std::path::Path) -> HashMap<String, Vec<String>> {
         let mut map = HashMap::new();
         let entries = std::fs::read_dir(commands_dir).expect("commands dir should exist");
@@ -519,6 +519,17 @@ mod tests {
             }
             let src = std::fs::read_to_string(&path)
                 .unwrap_or_else(|_| panic!("should read {}", path.display()));
+            for attribute in src
+                .lines()
+                .filter(|line| line.starts_with("#[tauri::command"))
+            {
+                assert_eq!(
+                    attribute,
+                    r#"#[tauri::command(rename_all = "snake_case")]"#,
+                    "command in {} would use a different wire convention",
+                    path.display()
+                );
+            }
             let mut i = 0;
             while i < src.len() {
                 let rest = &src[i..];
@@ -562,12 +573,8 @@ mod tests {
         map
     }
 
-    /// Phase 0.3: every invoke arg key sent from `api.ts` must exactly match
-    /// the corresponding `#[tauri::command]` parameter name. Tauri
-    /// deserializes the args object by exact key (no `rename_all` exists on
-    /// any command or input struct), so a camelCase key for a `snake_case`
-    /// parameter fails at runtime with a missing-key error. This test parses
-    /// both sides so the drift behind review C11 cannot regress.
+    /// The dispatcher test exercises required and optional keys at runtime.
+    /// Check every other command against the same explicit top-level convention.
     #[test]
     fn api_arg_keys_match_rust_params() {
         let manifest = env!("CARGO_MANIFEST_DIR");

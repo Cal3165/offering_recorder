@@ -95,7 +95,7 @@ async fn load_donations(pool: &Pool<Sqlite>, offering_id: Uuid) -> RepoResult<Ve
 
 /// Batch load cash totals for multiple offerings (avoids N+1).
 async fn load_cash_totals_batch(
-    pool: &Pool<Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     offering_ids: &[Uuid],
 ) -> RepoResult<std::collections::HashMap<Uuid, CashTotal>> {
     if offering_ids.is_empty() {
@@ -113,7 +113,7 @@ async fn load_cash_totals_batch(
         for id in chunk {
             q = q.bind(id);
         }
-        let rows = q.fetch_all(pool).await.map_err(map_db_err)?;
+        let rows = q.fetch_all(&mut *conn).await.map_err(map_db_err)?;
         for row in rows {
             let oid: Uuid = row.get("offering_id");
             let denom: Denomination = from_json(&row.get::<String, _>("denomination"))?;
@@ -126,7 +126,7 @@ async fn load_cash_totals_batch(
 
 /// Batch load donations for multiple offerings (avoids N+1).
 async fn load_donations_batch(
-    pool: &Pool<Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     offering_ids: &[Uuid],
 ) -> RepoResult<std::collections::HashMap<Uuid, Vec<Donation>>> {
     if offering_ids.is_empty() {
@@ -143,7 +143,7 @@ async fn load_donations_batch(
         for id in chunk {
             q = q.bind(id);
         }
-        let rows = q.fetch_all(pool).await.map_err(map_db_err)?;
+        let rows = q.fetch_all(&mut *conn).await.map_err(map_db_err)?;
         for row in rows {
             let oid: Uuid = row.get("offering_id");
             let donation = row_to_donation(&row)?;
@@ -155,7 +155,7 @@ async fn load_donations_batch(
 
 /// Batch load cash breakdowns for multiple donations (avoids N+1).
 async fn load_cash_breakdowns_batch(
-    pool: &Pool<Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     donation_ids: &[Uuid],
 ) -> RepoResult<std::collections::HashMap<Uuid, Option<CashTotal>>> {
     if donation_ids.is_empty() {
@@ -172,7 +172,7 @@ async fn load_cash_breakdowns_batch(
         for id in chunk {
             q = q.bind(id);
         }
-        let rows = q.fetch_all(pool).await.map_err(map_db_err)?;
+        let rows = q.fetch_all(&mut *conn).await.map_err(map_db_err)?;
         for row in rows {
             let did: Uuid = row.get("donation_id");
             let denom: Denomination = from_json(&row.get::<String, _>("denomination"))?;
@@ -512,19 +512,28 @@ impl OfferingRepository for SqliteOfferingRepository {
 
 impl SqliteOfferingRepository {
     async fn assemble(&self, rows: Vec<SqliteRow>) -> RepoResult<Vec<Offering>> {
-        let pool = self.pool.get();
+        let mut conn = self.pool.get().acquire().await.map_err(map_db_err)?;
+        Self::assemble_rows(&mut conn, rows).await
+    }
+
+    /// Read all parts of the selected offerings on the caller's connection.
+    /// Report queries keep this inside the same snapshot as amendment replay.
+    pub(super) async fn assemble_rows(
+        conn: &mut sqlx::SqliteConnection,
+        rows: Vec<SqliteRow>,
+    ) -> RepoResult<Vec<Offering>> {
         let offering_ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
 
         // Batch load cash totals (1 query instead of N)
-        let cash_totals = load_cash_totals_batch(&pool, &offering_ids).await?;
+        let cash_totals = load_cash_totals_batch(conn, &offering_ids).await?;
         // Batch load donations (1 query instead of N)
-        let donations_by_offering = load_donations_batch(&pool, &offering_ids).await?;
+        let donations_by_offering = load_donations_batch(conn, &offering_ids).await?;
         // Batch load cash breakdowns for all donations (1 query instead of N)
         let donation_ids: Vec<Uuid> = donations_by_offering
             .values()
             .flat_map(|ds| ds.iter().map(|d| d.id))
             .collect();
-        let breakdowns = load_cash_breakdowns_batch(&pool, &donation_ids).await?;
+        let breakdowns = load_cash_breakdowns_batch(conn, &donation_ids).await?;
 
         let mut offerings = Vec::with_capacity(rows.len());
         for row in rows {

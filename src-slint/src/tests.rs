@@ -153,7 +153,12 @@ fn catalog_sections_and_choice_values_are_valid() {
     assert_eq!(catalog::section_names().len(), catalog::SECTIONS.len() + 1);
     for (s_idx, (_, ops)) in catalog::SECTIONS.iter().enumerate() {
         let section = (s_idx + 1) as i32;
-        assert_eq!(catalog::action_names(section).len(), ops.len());
+        assert_eq!(catalog::action_names(section, true).len(), ops.len());
+        let restricted = catalog::action_names(section, false);
+        assert!(!restricted.contains(&"Subject-access report"));
+        for (index, title) in restricted.iter().enumerate() {
+            assert_eq!(ops[index].title, *title);
+        }
         for (o_idx, op) in ops.iter().enumerate() {
             let resolved = catalog::operation(section, o_idx as i32).expect("operation resolves");
             assert_eq!(resolved.id, op.id);
@@ -543,91 +548,99 @@ fn full_end_to_end_workflows_and_ux_guards() {
             .await
             .expect("inline lock offering");
 
-        // 8. Verify `amend_cash` prefills existing offering denominations (data-loss fix!)
-        let mut vals = configure_op(&mut backend, "Checking", "amend_cash", None, "").await;
-        vals.insert("offering".into(), offering_id.clone());
-        let mut vals = configure_op(
-            &mut backend,
-            "Checking",
-            "amend_cash",
-            Some(vals),
-            "offering",
-        )
-        .await;
-        assert_eq!(vals.get("1000").map(String::as_str), Some("1"));
-        assert_eq!(vals.get("500").map(String::as_str), Some("1"));
-        assert_eq!(vals.get("5000").map(String::as_str), Some(""));
-        vals.insert("500".into(), "2".into());
-        vals.insert("reason".into(), "Recounted £5 notes".into());
-        run_op(&mut backend, "Checking", "amend_cash", vals).await;
+        // Test a recount, then reconcile with the recorded gifts before banking.
+        for (previous, next, total) in [("1", "2", 2000), ("2", "1", 1500)] {
+            // 8. Verify `amend_cash` prefills existing offering denominations (data-loss fix!)
+            let mut vals = configure_op(&mut backend, "Checking", "amend_cash", None, "").await;
+            vals.insert("offering".into(), offering_id.clone());
+            let mut vals = configure_op(
+                &mut backend,
+                "Checking",
+                "amend_cash",
+                Some(vals),
+                "offering",
+            )
+            .await;
+            assert_eq!(vals.get("1000").map(String::as_str), Some("1"));
+            assert_eq!(vals.get("500").map(String::as_str), Some(previous));
+            assert_eq!(vals.get("5000").map(String::as_str), Some(""));
+            vals.insert("500".into(), next.into());
+            vals.insert("reason".into(), "Recounted £5 notes".into());
+            run_op(&mut backend, "Checking", "amend_cash", vals).await;
 
-        // Approve amendment: counter (alice), checker (bob), approve (alice)
-        let mut vals = configure_op(&mut backend, "Checking", "amend_counter", None, "").await;
-        vals.insert("offering".into(), offering_id.clone());
-        let mut vals = configure_op(
-            &mut backend,
-            "Checking",
-            "amend_counter",
-            Some(vals),
-            "offering",
-        )
-        .await;
-        let amend_id = first_choice(&backend, "amendment");
-        vals.insert("amendment".into(), amend_id.clone());
-        run_op(&mut backend, "Checking", "amend_counter", vals).await;
+            // Approve amendment: counter (alice), checker (bob), approve (alice)
+            let mut vals = configure_op(&mut backend, "Checking", "amend_counter", None, "").await;
+            vals.insert("offering".into(), offering_id.clone());
+            let mut vals = configure_op(
+                &mut backend,
+                "Checking",
+                "amend_counter",
+                Some(vals),
+                "offering",
+            )
+            .await;
+            let amend_id = first_choice(&backend, "amendment");
+            vals.insert("amendment".into(), amend_id.clone());
+            run_op(&mut backend, "Checking", "amend_counter", vals).await;
 
-        backend.execute(Action::SignOut).await.unwrap();
-        backend
-            .execute(Action::SignIn {
-                username: "bob".into(),
-                password: "BobSecret123!".into(),
-                confirm_password: String::new(),
-                display_name: String::new(),
-            })
-            .await
-            .unwrap();
-        let mut vals = configure_op(&mut backend, "Checking", "amend_checker", None, "").await;
-        vals.insert("offering".into(), offering_id.clone());
-        let mut vals = configure_op(
-            &mut backend,
-            "Checking",
-            "amend_checker",
-            Some(vals),
-            "offering",
-        )
-        .await;
-        vals.insert("amendment".into(), amend_id.clone());
-        run_op(&mut backend, "Checking", "amend_checker", vals).await;
+            backend.execute(Action::SignOut).await.unwrap();
+            backend
+                .execute(Action::SignIn {
+                    username: "bob".into(),
+                    password: "BobSecret123!".into(),
+                    confirm_password: String::new(),
+                    display_name: String::new(),
+                })
+                .await
+                .unwrap();
+            let mut vals = configure_op(&mut backend, "Checking", "amend_checker", None, "").await;
+            vals.insert("offering".into(), offering_id.clone());
+            let mut vals = configure_op(
+                &mut backend,
+                "Checking",
+                "amend_checker",
+                Some(vals),
+                "offering",
+            )
+            .await;
+            vals.insert("amendment".into(), amend_id.clone());
+            run_op(&mut backend, "Checking", "amend_checker", vals).await;
 
-        backend.execute(Action::SignOut).await.unwrap();
-        backend
-            .execute(Action::SignIn {
-                username: "alice".into(),
-                password: "Password123!".into(),
-                confirm_password: String::new(),
-                display_name: String::new(),
-            })
-            .await
-            .unwrap();
-        let mut vals = configure_op(&mut backend, "Checking", "amend_approve", None, "").await;
-        vals.insert("offering".into(), offering_id.clone());
-        let mut vals = configure_op(
-            &mut backend,
-            "Checking",
-            "amend_approve",
-            Some(vals),
-            "offering",
-        )
-        .await;
-        vals.insert("amendment".into(), amend_id);
-        run_op(&mut backend, "Checking", "amend_approve", vals).await;
+            backend.execute(Action::SignOut).await.unwrap();
+            backend
+                .execute(Action::SignIn {
+                    username: "alice".into(),
+                    password: "Password123!".into(),
+                    confirm_password: String::new(),
+                    display_name: String::new(),
+                })
+                .await
+                .unwrap();
+            let mut vals = configure_op(&mut backend, "Checking", "amend_approve", None, "").await;
+            vals.insert("offering".into(), offering_id.clone());
+            let mut vals = configure_op(
+                &mut backend,
+                "Checking",
+                "amend_approve",
+                Some(vals),
+                "offering",
+            )
+            .await;
+            vals.insert("amendment".into(), amend_id);
+            run_op(&mut backend, "Checking", "amend_approve", vals).await;
 
-        backend.execute(Action::ReturnToEntry).await.unwrap();
-        // Original £10 note was preserved while £5 notes increased to 2 => £20 total!
-        assert_eq!(
-            backend.view.offering.as_ref().unwrap().cash_total().pence(),
-            2000
-        );
+            backend.execute(Action::ReturnToEntry).await.unwrap();
+            backend.execute(Action::SelectMeeting(0)).await.unwrap();
+            assert_eq!(backend.view.offerings[0].cash_total().pence(), total);
+            assert_eq!(
+                backend.view.offering.as_ref().unwrap().cash_total().pence(),
+                total
+            );
+            if next == "2" {
+                configure_op(&mut backend, "Banking", "deposit_new", None, "").await;
+                assert_eq!(choice_count(&backend, "candidates"), 0);
+            }
+        }
 
         // 9. Banking: deposit create + actuals + status-filtered delete
         let mut vals = configure_op(&mut backend, "Banking", "deposit_new", None, "").await;
@@ -639,7 +652,7 @@ fn full_end_to_end_workflows_and_ux_guards() {
         let mut vals = configure_op(&mut backend, "Banking", "deposit_actuals", None, "").await;
         let deposit_id = first_choice(&backend, "deposit");
         vals.insert("deposit".into(), deposit_id);
-        vals.insert("cash".into(), "20.00".into());
+        vals.insert("cash".into(), "15.00".into());
         vals.insert("cheques".into(), "100.00".into());
         vals.insert("other".into(), "0.00".into());
         run_op(&mut backend, "Banking", "deposit_actuals", vals).await;
@@ -649,7 +662,18 @@ fn full_end_to_end_workflows_and_ux_guards() {
         assert_eq!(choice_count(&backend, "deposit"), 0);
 
         // 10. GASDS claim lifecycle
+        let mut vals = configure_op(&mut backend, "Claims", "claim_readiness", None, "").await;
+        vals.insert("building".into(), first_choice(&backend, "building"));
+        run_op(&mut backend, "Claims", "claim_readiness", vals).await;
+        assert!(backend
+            .view
+            .workspace_document
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("6 occasions"));
         let vals = configure_op(&mut backend, "Claims", "claim_new", None, "").await;
+        assert_eq!(choice_count(&backend, "building"), 1);
         run_op(&mut backend, "Claims", "claim_new", vals).await;
 
         let mut vals = configure_op(&mut backend, "Claims", "claim_prepare", None, "").await;
@@ -917,6 +941,49 @@ fn headless_ui_renders_all_redesigned_screens() {
         render("02_entry_tall", 1060, 1780);
         render("03_entry_narrow_390", 390, 820);
 
+        // Exercise the callbacks directly as well as the disabled buttons.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::bind_callbacks(&window, tx);
+        assert!(window.get_can_counter_sign());
+        window.set_attendance("12".into());
+        window.invoke_edit_attendance("12".into());
+        assert!(window.get_attendance_dirty());
+        window.invoke_counter_sign("".into());
+        assert!(rx.try_recv().is_err());
+        crate::present(
+            &window,
+            backend.view.clone(),
+            crate::Update::Refresh,
+            &mut ui,
+        );
+        window.invoke_edit_count(false, 0, "2".into());
+        assert!(window.get_cash_dirty());
+        window.invoke_checker_sign("".into());
+        window.invoke_counter_sign("".into());
+        assert!(rx.try_recv().is_err());
+        crate::present(
+            &window,
+            backend.view.clone(),
+            crate::Update::Refresh,
+            &mut ui,
+        );
+        window.invoke_counter_sign("".into());
+        let (action, update) = rx.try_recv().expect("sign after discarding changes");
+        backend.execute(action).await.unwrap();
+        window.set_attendance("99".into());
+        window.set_count_values(crate::count_model(&CashTotal::new()));
+        crate::present(&window, backend.view.clone(), update, &mut ui);
+        assert_eq!(window.get_attendance().as_str(), "84");
+        assert_eq!(
+            crate::parse_count(&window.get_count_values())
+                .unwrap()
+                .total()
+                .pence(),
+            8000
+        );
+        assert!(!window.get_editable());
+        window.set_busy(false);
+
         // 3. Overview Dashboard (auto-loaded cards + warning banner)
         configure_op(&mut backend, "Overview", "overview", None, "").await;
         crate::present(
@@ -981,5 +1048,129 @@ fn headless_ui_renders_all_redesigned_screens() {
         );
         render("08_reports_iif", 1060, 820);
         render("09_reports_narrow_390", 390, 820);
+
+        assert!(window.get_workspace_result_exportable());
+        window.invoke_workspace_field_changed(0, "2025-04-06".into());
+        assert!(!window.get_workspace_result_exportable());
+        assert!(window.get_workspace_result_text().is_empty());
+        window.invoke_workspace_export("stale.iif".into());
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn changed_subject_requires_regeneration_and_gift_aid_can_select_a_donor() {
+    block_on(async {
+        let tmp = TempDir::new("donor_export");
+        let mut backend = Backend::open(tmp.0.join("fixture.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        backend
+            .execute(Action::SignIn {
+                username: "admin".into(),
+                password: "fixture password".into(),
+                confirm_password: "fixture password".into(),
+                display_name: "Admin".into(),
+            })
+            .await
+            .unwrap();
+        for (first, last, line, postcode) in [
+            ("Anna", "First", "10 Oak Road", "EC1A 1BB"),
+            ("Bea", "Second", "1 High Street", "SW1A 1AA"),
+        ] {
+            let mut fields = configure_op(&mut backend, "Donors", "donor_new", None, "").await;
+            for (key, val) in [
+                ("first", first),
+                ("last", last),
+                ("basis", "Consent"),
+                ("type", "UK"),
+                ("line1", line),
+                ("postcode", postcode),
+            ] {
+                fields.insert(key.into(), val.into());
+            }
+            run_op(&mut backend, "Donors", "donor_new", fields).await;
+        }
+        let mut fields = configure_op(&mut backend, "Donors", "donor_export", None, "").await;
+        let choices = backend.view.workspace_form.as_ref().unwrap().fields[0]
+            .choices
+            .clone();
+        let id = |name: &str| {
+            choices
+                .iter()
+                .find(|(_, label)| label.contains(name))
+                .unwrap()
+                .0
+                .clone()
+        };
+        fields.insert("donor".into(), id("Anna"));
+        run_op(&mut backend, "Donors", "donor_export", fields.clone()).await;
+        assert!(backend
+            .view
+            .workspace_document
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Anna"));
+        fields.insert("donor".into(), id("Bea"));
+        let fields = configure_op(
+            &mut backend,
+            "Donors",
+            "donor_export",
+            Some(fields),
+            "donor",
+        )
+        .await;
+        let file = tmp.0.join("report.json");
+        let save = || Action::Workspace(Request::Export(file.to_string_lossy().into_owned()));
+        assert!(backend.execute(save()).await.is_err());
+        assert!(!file.exists());
+        run_op(&mut backend, "Donors", "donor_export", fields).await;
+        backend.execute(save()).await.unwrap();
+        let report = fs::read_to_string(file).unwrap();
+        assert!(report.contains("Bea"));
+        assert!(!report.contains("Anna"));
+
+        let mut fields = configure_op(&mut backend, "Users", "user_new", None, "").await;
+        for (key, val) in [
+            ("username", "gift"),
+            ("name", "Gift Aid"),
+            ("roles", "GiftAid"),
+            ("password", "fixture password"),
+        ] {
+            fields.insert(key.into(), val.into());
+        }
+        run_op(&mut backend, "Users", "user_new", fields).await;
+        backend.execute(Action::SignOut).await.unwrap();
+        backend
+            .execute(Action::SignIn {
+                username: "gift".into(),
+                password: "fixture password".into(),
+                confirm_password: String::new(),
+                display_name: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(!catalog::can_export_subject(
+            backend.view.actor.as_ref().unwrap()
+        ));
+        let sections = catalog::visible_sections(backend.view.actor.as_ref().unwrap());
+        assert!(!sections.iter().any(|(_, name)| *name == "Donors"));
+        assert!(sections.iter().any(|(_, name)| *name == "Gift Aid"));
+        let mut fields = configure_op(&mut backend, "Gift Aid", "declaration_new", None, "").await;
+        fields.insert("donor".into(), id("Bea"));
+        let mut fields = configure_op(
+            &mut backend,
+            "Gift Aid",
+            "declaration_new",
+            Some(fields),
+            "donor",
+        )
+        .await;
+        assert_eq!(fields["name"], "Bea Second");
+        assert_eq!(fields["line1"], "1 High Street");
+        fields.insert("charity".into(), "Grace Church".into());
+        fields.insert("wording".into(), "v1".into());
+        run_op(&mut backend, "Gift Aid", "declaration_new", fields).await;
     });
 }

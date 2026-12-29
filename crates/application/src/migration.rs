@@ -9,6 +9,7 @@ use crate::permissions::can_manage_migration;
 pub enum CsvRowStatus {
     Created,
     Duplicate,
+    NeedsReview,
     Error,
 }
 
@@ -24,6 +25,7 @@ pub struct CsvImportRow {
 pub struct CsvImportSummary {
     pub created: usize,
     pub duplicates: usize,
+    pub needs_review: usize,
     pub errors: usize,
     pub rows: Vec<CsvImportRow>,
     /// Transparency note (plan Phases 5.2/6.3): the operator chooses ONE
@@ -46,8 +48,8 @@ impl<'a> MigrationService<'a> {
 
     /// Import donors from CSV text. The first row must be a header containing
     /// first-name and last-name columns (aliases such as "Forename"/"Surname"
-    /// are recognised). Rows whose first/last name matches an existing donor
-    /// are skipped as duplicates; invalid rows are reported per-row.
+    /// are recognised). An identical name and profile is a duplicate. Possible
+    /// matches with different profiles are held for operator review.
     ///
     /// `lawful_basis` is the operator's per-batch basis choice (plan Phase
     /// 6.3): one basis for the whole batch, passed explicitly — there is no
@@ -62,6 +64,19 @@ impl<'a> MigrationService<'a> {
         csv: &str,
         lawful_basis: Option<LawfulBasis>,
     ) -> AppResult<CsvImportSummary> {
+        self.import_csv_rows(actor, csv, lawful_basis, None).await
+    }
+
+    /// An explicit confirmation processes only that row, never the rest of the batch.
+    /// # Errors
+    /// Returns an error for invalid headers, row numbers or unauthorized users.
+    pub async fn import_csv_rows(
+        &self,
+        actor: &User,
+        csv: &str,
+        lawful_basis: Option<LawfulBasis>,
+        confirm_row: Option<u32>,
+    ) -> AppResult<CsvImportSummary> {
         if !can_manage_migration(actor) {
             return Err(unauthorized("manage migration"));
         }
@@ -74,55 +89,44 @@ impl<'a> MigrationService<'a> {
             return Err(AppError::Validation("CSV is empty".into()));
         }
         let map = detect_header(&rows[0])?;
+        let confirmation = confirm_row.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        if confirmation.is_some_and(|n| {
+            n < 2 || n > rows.len() || rows[n - 1].iter().all(|v| v.trim().is_empty())
+        }) {
+            return Err(AppError::Validation(
+                "Choose a non-empty CSV data row".into(),
+            ));
+        }
         let mut summary = CsvImportSummary::default();
         for (i, raw) in rows.iter().enumerate().skip(1) {
-            if raw.iter().all(|f| f.trim().is_empty()) {
+            let row = i + 1;
+            if raw.iter().all(|f| f.trim().is_empty()) || confirmation.is_some_and(|n| n != row) {
                 continue;
             }
-            let row_no = i + 1;
-            match build_input(raw, &map, lawful_basis) {
+            let mut name = String::new();
+            let outcome = match build_input(raw, &map, lawful_basis) {
                 Ok(input) => {
-                    let name = format!("{} {}", input.first_name, input.last_name);
-                    match self.donors.create_donor_migrated(actor, input, false).await {
-                        Ok(d) => {
-                            summary.created += 1;
-                            summary.rows.push(CsvImportRow {
-                                row: row_no,
-                                name: d.display_name(),
-                                status: CsvRowStatus::Created,
-                                message: None,
-                            });
-                        }
-                        Err(AppError::Conflict(msg)) => {
-                            summary.duplicates += 1;
-                            summary.rows.push(CsvImportRow {
-                                row: row_no,
-                                name: name.clone(),
-                                status: CsvRowStatus::Duplicate,
-                                message: Some(msg),
-                            });
-                        }
-                        Err(e) => {
-                            summary.errors += 1;
-                            summary.rows.push(CsvImportRow {
-                                row: row_no,
-                                name,
-                                status: CsvRowStatus::Error,
-                                message: Some(e.to_string()),
-                            });
-                        }
-                    }
+                    name = format!("{} {}", input.first_name, input.last_name);
+                    self.import_one(actor, input, confirmation.is_some()).await
                 }
-                Err(msg) => {
-                    summary.errors += 1;
-                    summary.rows.push(CsvImportRow {
-                        row: row_no,
-                        name: String::new(),
-                        status: CsvRowStatus::Error,
-                        message: Some(msg),
-                    });
-                }
+                Err(msg) => Err(AppError::Validation(msg)),
+            };
+            let (status, message) = match outcome {
+                Ok(result) => result,
+                Err(e) => (CsvRowStatus::Error, Some(e.to_string())),
+            };
+            match status {
+                CsvRowStatus::Created => summary.created += 1,
+                CsvRowStatus::Duplicate => summary.duplicates += 1,
+                CsvRowStatus::NeedsReview => summary.needs_review += 1,
+                CsvRowStatus::Error => summary.errors += 1,
             }
+            summary.rows.push(CsvImportRow {
+                row,
+                name,
+                status,
+                message,
+            });
         }
         if summary.created > 0 {
             summary.basis_note = match lawful_basis {
@@ -137,6 +141,46 @@ impl<'a> MigrationService<'a> {
             };
         }
         Ok(summary)
+    }
+
+    async fn import_one(
+        &self,
+        actor: &User,
+        input: CreateDonorInput,
+        confirmed: bool,
+    ) -> AppResult<(CsvRowStatus, Option<String>)> {
+        let address = input.to_address()?;
+        let mut possible = false;
+        for donor in self.donors.search_for_duplicates(actor, &input).await? {
+            let same_name = donor.first_name.to_lowercase()
+                == input.first_name.trim().to_lowercase()
+                && donor.last_name.to_lowercase() == input.last_name.trim().to_lowercase();
+            let same_email = donor
+                .email
+                .as_deref()
+                .zip(input.email.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            if same_name
+                && donor.address == address
+                && donor.preferred_name == input.preferred_name
+                && (same_email || donor.email == input.email)
+                && donor.phone == input.phone
+            {
+                return Ok((
+                    CsvRowStatus::Duplicate,
+                    Some("Matching name and profile already recorded".into()),
+                ));
+            }
+            possible |= same_name || same_email;
+        }
+        if possible && !confirmed {
+            return Ok((CsvRowStatus::NeedsReview, Some(
+                "Name or email matches a different profile. Check the donor register before confirming this row as a different person.".into())));
+        }
+        self.donors
+            .create_donor_migrated(actor, input, true)
+            .await?;
+        Ok((CsvRowStatus::Created, None))
     }
 }
 
